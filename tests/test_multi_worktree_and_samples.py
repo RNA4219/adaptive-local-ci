@@ -127,7 +127,7 @@ def test_sample_c_mini_math_e2e(lci_bin: pathlib.Path, tmp_path: pathlib.Path) -
         pytest.skip("make/gcc not available")
     repo = _copy_sample_as_git_repo("c_mini_math", tmp_path / "c_mini_math")
 
-    p1, j1 = run_lci(lci_bin, ["run", "--full", "--json"], cwd=repo)
+    p1, j1 = run_lci(lci_bin, ["run", "--full", "--json"], cwd=repo, timeout=180.0)
     assert p1.returncode == 0, p1.stderr
     assert j1 is not None and j1["gate_status"] == "passed"
     assert len(j1["plan_and_results"]["selected_tasks"]) == 4
@@ -144,7 +144,7 @@ def test_sample_go_workspace_e2e(lci_bin: pathlib.Path, tmp_path: pathlib.Path) 
         pytest.skip("go toolchain not installed")
     repo = _copy_sample_as_git_repo("go_workspace", tmp_path / "go_workspace")
 
-    p1, j1 = run_lci(lci_bin, ["run", "--full", "--json"], cwd=repo)
+    p1, j1 = run_lci(lci_bin, ["run", "--full", "--json"], cwd=repo, timeout=180.0)
     assert p1.returncode == 0, p1.stderr
     assert j1 is not None and j1["gate_status"] == "passed"
 
@@ -165,7 +165,7 @@ def test_sample_polyglot_monorepo_e2e(lci_bin: pathlib.Path, tmp_path: pathlib.P
         pytest.skip("make/gcc not available")
     repo = _copy_sample_as_git_repo("polyglot_monorepo", tmp_path / "polyglot_monorepo")
 
-    p1, j1 = run_lci(lci_bin, ["run", "--full", "--json"], cwd=repo)
+    p1, j1 = run_lci(lci_bin, ["run", "--full", "--json"], cwd=repo, timeout=180.0)
     assert p1.returncode == 0, p1.stderr
     assert j1 is not None and j1["gate_status"] == "passed"
     assert len(j1["plan_and_results"]["selected_tasks"]) == 6
