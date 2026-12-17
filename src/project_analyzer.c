@@ -921,10 +921,10 @@ static void collect_module_inferred_deps(
 ) {
     if (*files_scanned >= max_files || *buf_cnt >= buf_cap) return;
 #ifdef _WIN32
-    char pat[600];
+    char pat[680];
     snprintf(pat, sizeof(pat), "%s/*", dir_path);
-    wchar_t wpat[600];
-    if (MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 600) <= 0) return;
+    wchar_t wpat[680];
+    if (MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 680) <= 0) return;
     WIN32_FIND_DATAW ffd;
     HANDLE hFind = FindFirstFileW(wpat, &ffd);
     if (hFind == INVALID_HANDLE_VALUE) return;
@@ -2304,10 +2304,10 @@ static bool cmake_has_testing(const char *path) {
 static bool dir_has_csproj(const char *dir_path, char *out_name, size_t cap) {
     bool found = false;
 #ifdef _WIN32
-    char pat[600];
+    char pat[640];
     snprintf(pat, sizeof(pat), "%s/*.csproj", dir_path);
-    wchar_t wpat[600];
-    if (MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 600) > 0) {
+    wchar_t wpat[640];
+    if (MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 640) > 0) {
         WIN32_FIND_DATAW ffd;
         HANDLE h = FindFirstFileW(wpat, &ffd);
         if (h != INVALID_HANDLE_VALUE) {
@@ -2767,10 +2767,10 @@ bool lci_project_load_or_analyze(lci_arena_t *a, lci_project_t *proj, bool allow
 
     /* Check immediate subdirectories for remaining polyglot / non-workspace layouts */
 #ifdef _WIN32
-    char pat[600];
+    char pat[640];
     snprintf(pat, sizeof(pat), "%s/*", proj->repo_root);
-    wchar_t wpat[600];
-    if (MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 600) > 0) {
+    wchar_t wpat[640];
+    if (MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 640) > 0) {
         WIN32_FIND_DATAW ffd;
         HANDLE hFind = FindFirstFileW(wpat, &ffd);
         if (hFind != INVALID_HANDLE_VALUE) {
