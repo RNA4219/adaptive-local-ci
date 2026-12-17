@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/RNA4219/adaptive-local-ci/schemas/lci_report.schema.json",
+  "title": "adaptive-local-ci Machine Output Envelope (lci.report.v1)",
+  "type": "object",
+  "required": ["schema", "command", "exit_code"],
+  "properties": {
+    "schema": { "type": "string", "const": "lci.report.v1" },
+    "command": { "type": "string" },
+    "mode": { "type": "string", "enum": ["adaptive", "fast", "full", "audit", "plan", "plan_only"] },
+    "exit_code": { "type": "integer", "minimum": 0, "maximum": 5 },
+    "gate_status": {
+      "type": "string",
+      "enum": [
+        "passed", "failed", "fast_partial_only", "blocked",
+        "timed_out", "cancelled", "unknown", "unsupported", "plan_only",
+        "audit_violation", "gate_violation", "error", "stale_base_drift",
+        "unknown_toctou_drift", "unsupported_platform_gate"
+      ]
+    },
+    "optimality_class": {
+      "type": "string",
+      "enum": [
+        "exact_minimal_sound_closure",
+        "exact_ttff_optimal_under_estimates",
+        "exact_small_dag",
+        "feasible_priority_approximation",
+        "diagnostic_check",
+        "history_query",
+        "storage_management",
+        "safety_halted",
+        "none"
+      ]
+    },
+    "selection_strategy": { "type": "string" },
+    "timings_ms": {
+      "type": "object",
+      "properties": {
+        "change_detect_ms": { "type": "number" },
+        "impact_and_select_ms": { "type": "number" },
+        "dag_plan_ms": { "type": "number" },
+        "execution_wall_ms": { "type": "number" },
+        "journal_commit_ms": { "type": "number" },
+        "total_wall_ms": { "type": "number" },
+        "first_failure_ms": { "type": ["number", "null"] }
+      }
+    },
+    "history_freshness": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["fresh", "cold_empty", "stale_commit_drift", "stale_age"]
+        },
+        "compacted_runs": { "type": "integer" },
+        "unfolded_segments_merged": { "type": "integer" }
+      }
+    },
+    "plan_and_results": {
+      "type": "object",
+      "required": ["selected_tasks", "omitted_tasks", "unverified_surfaces", "rerun_targets"],
+      "properties": {
+        "selected_tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "category", "status"],
+            "properties": {
+              "id": { "type": "string" },
+              "category": { "type": "string" },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "passed", "failed", "skipped", "cached", "cancelled",
+                  "timed_out", "unknown", "blocked", "unsupported"
+                ]
+              },
+              "priority_score": { "type": "integer" },
+              "selection_reason": { "type": "string" },
+              "cache_key": { "type": "string" },
+              "wall_ms": { "type": "number" },
+              "peak_ram_mb": { "type": "number" },
+              "exit_code": { "type": "integer" },
+              "flaky_candidate": { "type": "boolean" }
+            }
+          }
+        },
+        "omitted_tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "task_id", "status", "omission_reason", "related_changes",
+              "dependencies_evaluated", "history_referenced", "policy_applied",
+              "decision_assumptions", "non_guaranteed_scope"
+            ]
+          }
+        },
+        "unverified_surfaces": { "type": "array", "items": { "type": "string" } },
+        "rerun_targets": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "non_guarantees": { "type": "array", "items": { "type": "string" } }
+  }
+}

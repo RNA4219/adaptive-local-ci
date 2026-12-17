@@ -1,0 +1,5 @@
+{
+  "abi_version": 1,
+  "magic_hex": "4C434931",
+  "required_fields": ["abi", "tag", "value", "crc"]
+}

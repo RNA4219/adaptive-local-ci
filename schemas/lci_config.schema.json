@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/RNA4219/adaptive-local-ci/schemas/lci_config.schema.json",
+  "title": "adaptive-local-ci Project Configuration (lci.json)",
+  "type": "object",
+  "required": ["schema_version", "project_name", "modules", "tasks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "project_name": { "type": "string", "minLength": 1 },
+    "trusted": { "type": "boolean", "default": false },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_parallel_jobs": { "type": "integer", "minimum": 0 },
+        "max_ram_mb": { "type": "integer", "minimum": 16 },
+        "min_free_disk_mb": { "type": "integer", "minimum": 0 },
+        "max_cache_mb": { "type": "integer", "minimum": 1 },
+        "max_journal_mb": { "type": "integer", "minimum": 1 },
+        "default_timeout_ms": { "type": "integer", "minimum": 50 }
+      }
+    },
+    "global_invalidate_paths": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "path"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "language": { "type": "string" },
+          "deps": { "type": "array", "items": { "type": "string" } },
+          "dep_confidence": { "type": "string", "enum": ["known", "estimated", "unknown"] },
+          "has_dynamic_reflection_or_unknown_deps": { "type": "boolean" },
+          "lockfiles": { "type": "array", "items": { "type": "string" } },
+          "build_files": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "category", "command"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "module": { "type": "string" },
+          "module_id": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": [
+              "format", "lint", "typecheck", "build", "unit", "integration",
+              "contract", "e2e", "dep_check", "package", "differential", "custom"
+            ]
+          },
+          "command": { "type": "string", "minLength": 1 },
+          "workdir": { "type": "string" },
+          "deps": { "type": "array", "items": { "type": "string" } },
+          "mandatory": { "type": "boolean" },
+          "tier": { "type": "integer", "minimum": 0, "maximum": 4 },
+          "cache_policy": {
+            "type": "string",
+            "enum": ["hermetic_deterministic", "conditional_ttl", "non_deterministic_or_external"]
+          },
+          "ttl_seconds": { "type": "integer", "minimum": 0 },
+          "exclusive_resource": { "type": "string" },
+          "supported_os": { "type": "array", "items": { "type": "string" } },
+          "supported_arch": { "type": "array", "items": { "type": "string" } },
+          "est_ms": { "type": "integer", "minimum": 1 },
+          "est_ram_mb": { "type": "integer", "minimum": 1 },
+          "timeout_ms": { "type": "integer", "minimum": 50 },
+          "env_inputs": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

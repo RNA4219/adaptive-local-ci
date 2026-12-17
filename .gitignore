@@ -1,0 +1,47 @@
+# Build outputs & compiler caches
+/bin/
+/build/
+/dist/
+/out/
+/target/
+/zig-cache/
+/.zig-cache/
+/zig-out/
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+*.gcda
+*.gcno
+*.gcov
+*.gcov.json.gz
+
+# Local CI runtime state
+.lci/
+
+# Benchmark scratch outputs
+/raw_data/
+/benchmarks/results/
+/benchmarks/raw_traces/
+/benchmarks/corpora_tmp/
+*.sqlite-wal
+*.sqlite-shm
+*.tmp
+*.log
+
+# Python / OS / Editor
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.DS_Store
+Thumbs.db
+.env
+.env.*

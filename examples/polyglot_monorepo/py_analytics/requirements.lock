@@ -1,0 +1,3 @@
+# Deterministic offline lockfile for py_analytics
+# python-stdlib-only==1.0 sha256:0000000000000000000000000000000000000000000000000000000000000001
+abi_version=1

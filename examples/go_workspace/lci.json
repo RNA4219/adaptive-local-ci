@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "project_name": "go-workspace",
+  "trusted": true,
+  "budgets": {
+    "max_parallel_jobs": 4,
+    "max_ram_mb": 2048,
+    "min_free_disk_mb": 512,
+    "max_cache_mb": 32,
+    "max_journal_mb": 8,
+    "default_timeout_ms": 60000
+  },
+  "global_invalidate_paths": [
+    "lci.json",
+    "go.mod"
+  ],
+  "modules": [
+    {
+      "id": "hashutil",
+      "path": "pkg/hashutil",
+      "language": "go",
+      "deps": [],
+      "dep_confidence": "known",
+      "lockfiles": [],
+      "build_files": ["go.mod"]
+    },
+    {
+      "id": "dag",
+      "path": "pkg/dag",
+      "language": "go",
+      "deps": ["hashutil"],
+      "dep_confidence": "known",
+      "lockfiles": [],
+      "build_files": ["go.mod"]
+    },
+    {
+      "id": "app",
+      "path": "cmd/app",
+      "language": "go",
+      "deps": ["hashutil", "dag"],
+      "dep_confidence": "known",
+      "lockfiles": [],
+      "build_files": ["go.mod"]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "workspace:vet",
+      "module": "app",
+      "category": "lint",
+      "command": "go vet ./...",
+      "workdir": ".",
+      "deps": [],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 400,
+      "est_ram_mb": 128,
+      "env_inputs": ["GOOS", "GOARCH", "CGO_ENABLED"]
+    },
+    {
+      "id": "hashutil:unit",
+      "module": "hashutil",
+      "category": "unit",
+      "command": "go test -count=1 ./pkg/hashutil/...",
+      "workdir": ".",
+      "deps": [],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 350,
+      "est_ram_mb": 128,
+      "env_inputs": ["GOOS", "GOARCH"]
+    },
+    {
+      "id": "dag:unit",
+      "module": "dag",
+      "category": "unit",
+      "command": "go test -count=1 ./pkg/dag/...",
+      "workdir": ".",
+      "deps": ["hashutil:unit"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 350,
+      "est_ram_mb": 128,
+      "env_inputs": ["GOOS", "GOARCH"]
+    },
+    {
+      "id": "app:unit",
+      "module": "app",
+      "category": "unit",
+      "command": "go test -count=1 ./cmd/app/...",
+      "workdir": ".",
+      "deps": ["dag:unit"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 400,
+      "est_ram_mb": 128,
+      "env_inputs": ["GOOS", "GOARCH"]
+    },
+    {
+      "id": "app:build",
+      "module": "app",
+      "category": "build",
+      "command": "go build -o NUL ./cmd/app",
+      "workdir": ".",
+      "deps": ["workspace:vet", "app:unit"],
+      "mandatory": true,
+      "tier": 2,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows"],
+      "est_ms": 500,
+      "est_ram_mb": 192,
+      "env_inputs": ["GOOS", "GOARCH", "CGO_ENABLED"]
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "project_name": "polyglot-monorepo",
+  "trusted": true,
+  "budgets": {
+    "max_parallel_jobs": 4,
+    "max_ram_mb": 2048,
+    "min_free_disk_mb": 512,
+    "max_cache_mb": 64,
+    "max_journal_mb": 16,
+    "default_timeout_ms": 60000
+  },
+  "global_invalidate_paths": [
+    "lci.json",
+    "contract_gate/schema.json"
+  ],
+  "modules": [
+    {
+      "id": "c_core",
+      "path": "c_core",
+      "language": "c",
+      "deps": [],
+      "dep_confidence": "known",
+      "lockfiles": [],
+      "build_files": ["c_core/Makefile", "c_core/include/codec.h"]
+    },
+    {
+      "id": "py_analytics",
+      "path": "py_analytics",
+      "language": "python",
+      "deps": ["c_core"],
+      "dep_confidence": "known",
+      "lockfiles": ["py_analytics/requirements.lock"],
+      "build_files": ["py_analytics/pyproject.toml"]
+    },
+    {
+      "id": "js_sdk",
+      "path": "js_sdk",
+      "language": "javascript",
+      "deps": ["c_core"],
+      "dep_confidence": "known",
+      "lockfiles": ["js_sdk/package-lock.json"],
+      "build_files": ["js_sdk/package.json"]
+    },
+    {
+      "id": "contract_gate",
+      "path": "contract_gate",
+      "language": "python",
+      "deps": ["c_core", "py_analytics", "js_sdk"],
+      "dep_confidence": "known",
+      "lockfiles": [],
+      "build_files": ["contract_gate/schema.json"]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "c_core:lint",
+      "module": "c_core",
+      "category": "lint",
+      "command": "make -C c_core lint",
+      "workdir": ".",
+      "deps": [],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 120,
+      "est_ram_mb": 48,
+      "env_inputs": ["CC", "CFLAGS"]
+    },
+    {
+      "id": "c_core:build",
+      "module": "c_core",
+      "category": "build",
+      "command": "make -C c_core build",
+      "workdir": ".",
+      "deps": ["c_core:lint"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "exclusive_resource": "c_core_bin",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 180,
+      "est_ram_mb": 64,
+      "env_inputs": ["CC", "CFLAGS"]
+    },
+    {
+      "id": "c_core:unit",
+      "module": "c_core",
+      "category": "unit",
+      "command": "make -C c_core test",
+      "workdir": ".",
+      "deps": ["c_core:build"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "exclusive_resource": "c_core_bin",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 150,
+      "est_ram_mb": 48,
+      "env_inputs": ["CC", "CFLAGS"]
+    },
+    {
+      "id": "py_analytics:unit",
+      "module": "py_analytics",
+      "category": "unit",
+      "command": "python -m unittest discover -s py_analytics/tests -p test_*.py",
+      "workdir": ".",
+      "deps": ["c_core:build"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 160,
+      "est_ram_mb": 64,
+      "env_inputs": ["PYTHONPATH"]
+    },
+    {
+      "id": "js_sdk:unit",
+      "module": "js_sdk",
+      "category": "unit",
+      "command": "node js_sdk/test/sdk.test.js",
+      "workdir": ".",
+      "deps": ["c_core:build"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 140,
+      "est_ram_mb": 64,
+      "env_inputs": ["NODE_OPTIONS"]
+    },
+    {
+      "id": "contract_gate:verify",
+      "module": "contract_gate",
+      "category": "contract",
+      "command": "python contract_gate/verify_contract.py",
+      "workdir": ".",
+      "deps": ["c_core:build"],
+      "mandatory": true,
+      "tier": 2,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 250,
+      "est_ram_mb": 96,
+      "env_inputs": ["PYTHONPATH", "NODE_OPTIONS"]
+    }
+  ]
+}

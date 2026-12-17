@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "project_name": "c-mini-math",
+  "trusted": true,
+  "budgets": {
+    "max_parallel_jobs": 4,
+    "max_ram_mb": 1024,
+    "min_free_disk_mb": 512,
+    "max_cache_mb": 16,
+    "max_journal_mb": 8,
+    "default_timeout_ms": 30000
+  },
+  "global_invalidate_paths": [
+    "lci.json",
+    "Makefile"
+  ],
+  "modules": [
+    {
+      "id": "mini_math",
+      "path": ".",
+      "language": "c",
+      "deps": [],
+      "dep_confidence": "known",
+      "lockfiles": [],
+      "build_files": [
+        "Makefile",
+        "math_ops.h"
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "mini_math:lint",
+      "module": "mini_math",
+      "category": "lint",
+      "command": "make lint",
+      "workdir": ".",
+      "deps": [],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 60,
+      "est_ram_mb": 32,
+      "env_inputs": ["CC", "CFLAGS"]
+    },
+    {
+      "id": "mini_math:unit_arith",
+      "module": "mini_math",
+      "category": "unit",
+      "command": "make test-arith",
+      "workdir": ".",
+      "deps": ["mini_math:lint"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 90,
+      "est_ram_mb": 32,
+      "env_inputs": ["CC", "CFLAGS"]
+    },
+    {
+      "id": "mini_math:unit_clamp",
+      "module": "mini_math",
+      "category": "unit",
+      "command": "make test-clamp",
+      "workdir": ".",
+      "deps": ["mini_math:lint"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 90,
+      "est_ram_mb": 32,
+      "env_inputs": ["CC", "CFLAGS"]
+    },
+    {
+      "id": "mini_math:unit_gcd",
+      "module": "mini_math",
+      "category": "unit",
+      "command": "make test-gcd",
+      "workdir": ".",
+      "deps": ["mini_math:lint"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "supported_os": ["windows", "linux", "macos"],
+      "est_ms": 90,
+      "est_ram_mb": 32,
+      "env_inputs": ["CC", "CFLAGS"]
+    }
+  ]
+}
