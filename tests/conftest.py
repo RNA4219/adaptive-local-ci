@@ -69,6 +69,8 @@ def run_lci(
         env=make_tool_env(env),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
     parsed: dict[str, Any] | None = None
@@ -83,6 +85,8 @@ def git_run(repo_dir: pathlib.Path, *git_args: str) -> str:
         cwd=str(repo_dir),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return res.stdout.strip()
