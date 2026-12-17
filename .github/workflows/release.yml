@@ -19,16 +19,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
-            artifact: lci-linux-x86_64
           - os: macos-latest
-            target: macos-arm64
-            artifact: lci-macos-arm64
-          - os: macos-latest
-            target: macos-x86_64
-            artifact: lci-macos-x86_64
+            target: macos-arm64-and-x86_64
           - os: windows-latest
             target: windows-x86_64
-            artifact: lci-windows-x86_64.exe
 
     steps:
       - name: Checkout repository
@@ -39,38 +33,37 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Build release binary
+      - name: Build release binaries
         shell: bash
         run: |
           mkdir -p dist
-          if [ "${{ matrix.target }}" = "macos-x86_64" ]; then
-            clang -arch x86_64 -std=c11 -O3 -Wall -Wextra -Werror -Wformat=2 -Wshadow -Iinclude \
-              src/core_base.c src/project_analyzer.c src/change_detector.c \
-              src/journal_and_cache.c src/impact_and_selector.c src/dag_and_scheduler.c \
-              src/runner.c src/cli_main.c -o "dist/${{ matrix.artifact }}" -lpthread -lm
-            strip "dist/${{ matrix.artifact }}"
-          elif [ "${{ matrix.target }}" = "macos-arm64" ]; then
+          if [ "${{ matrix.target }}" = "macos-arm64-and-x86_64" ]; then
             clang -arch arm64 -std=c11 -O3 -Wall -Wextra -Werror -Wformat=2 -Wshadow -Iinclude \
               src/core_base.c src/project_analyzer.c src/change_detector.c \
               src/journal_and_cache.c src/impact_and_selector.c src/dag_and_scheduler.c \
-              src/runner.c src/cli_main.c -o "dist/${{ matrix.artifact }}" -lpthread -lm
-            strip "dist/${{ matrix.artifact }}"
+              src/runner.c src/cli_main.c -o "dist/lci-macos-arm64" -lpthread -lm
+            strip "dist/lci-macos-arm64"
+            "./dist/lci-macos-arm64" --version --json
+
+            clang -arch x86_64 -std=c11 -O3 -Wall -Wextra -Werror -Wformat=2 -Wshadow -Iinclude \
+              src/core_base.c src/project_analyzer.c src/change_detector.c \
+              src/journal_and_cache.c src/impact_and_selector.c src/dag_and_scheduler.c \
+              src/runner.c src/cli_main.c -o "dist/lci-macos-x86_64" -lpthread -lm
+            strip "dist/lci-macos-x86_64"
+          elif [ "${{ matrix.target }}" = "linux-x86_64" ]; then
+            python scripts/build.py --out "dist/lci-linux-x86_64"
+            "./dist/lci-linux-x86_64" --version --json
           else
-            python scripts/build.py --out "dist/${{ matrix.artifact }}"
+            python scripts/build.py --out "dist/lci-windows-x86_64.exe"
+            "./dist/lci-windows-x86_64.exe" --version --json
           fi
-          ls -lh "dist/${{ matrix.artifact }}"
+          ls -lh dist/
 
-      - name: Smoke test native binary
-        if: matrix.target != 'macos-x86_64'
-        shell: bash
-        run: |
-          "./dist/${{ matrix.artifact }}" --version --json
-
-      - name: Upload release artifact
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          name: ${{ matrix.target }}
+          path: dist/lci-*
 
   publish-release:
     name: Publish GitHub Release
@@ -95,10 +88,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          REPO="${GITHUB_REPOSITORY}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
           else
             gh release create "$TAG" dist/* \
+              --repo "$REPO" \
               --title "adaptive-local-ci $TAG" \
               --generate-notes
           fi
