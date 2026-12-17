@@ -1,0 +1,103 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-artifacts:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            artifact: lci-linux-x86_64
+          - os: macos-latest
+            target: macos-arm64
+            artifact: lci-macos-arm64
+          - os: macos-latest
+            target: macos-x86_64
+            artifact: lci-macos-x86_64
+          - os: windows-latest
+            target: windows-x86_64
+            artifact: lci-windows-x86_64.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.target }}" = "macos-x86_64" ]; then
+            clang -arch x86_64 -std=c11 -O3 -Wall -Wextra -Werror -Wformat=2 -Wshadow -Iinclude \
+              src/core_base.c src/project_analyzer.c src/change_detector.c \
+              src/journal_and_cache.c src/impact_and_selector.c src/dag_and_scheduler.c \
+              src/runner.c src/cli_main.c -o "dist/${{ matrix.artifact }}" -lpthread -lm
+            strip "dist/${{ matrix.artifact }}"
+          elif [ "${{ matrix.target }}" = "macos-arm64" ]; then
+            clang -arch arm64 -std=c11 -O3 -Wall -Wextra -Werror -Wformat=2 -Wshadow -Iinclude \
+              src/core_base.c src/project_analyzer.c src/change_detector.c \
+              src/journal_and_cache.c src/impact_and_selector.c src/dag_and_scheduler.c \
+              src/runner.c src/cli_main.c -o "dist/${{ matrix.artifact }}" -lpthread -lm
+            strip "dist/${{ matrix.artifact }}"
+          else
+            python scripts/build.py --out "dist/${{ matrix.artifact }}"
+          fi
+          ls -lh "dist/${{ matrix.artifact }}"
+
+      - name: Smoke test native binary
+        if: matrix.target != 'macos-x86_64'
+        shell: bash
+        run: "./dist/${{ matrix.artifact }}" --version --json
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-artifacts
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum lci-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "adaptive-local-ci $TAG" \
+              --generate-notes
+          fi

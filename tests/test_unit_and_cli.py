@@ -181,7 +181,7 @@ def test_c_source_safety_and_binary_budget(lci_bin: pathlib.Path) -> None:
 def test_version_and_help(lci_bin: pathlib.Path, tmp_path: pathlib.Path) -> None:
     p_ver, j_ver = run_lci(lci_bin, ["--version", "--json"], cwd=tmp_path)
     assert p_ver.returncode == 0
-    assert j_ver is not None and j_ver["version"] == "1.0.0"
+    assert j_ver is not None and j_ver["version"] == "1.1.0"
 
     p_help, _ = run_lci(lci_bin, ["--help"], cwd=tmp_path)
     assert p_help.returncode == 0

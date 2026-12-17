@@ -18,6 +18,7 @@ def _load_report_validator() -> Draft202012Validator:
 
 
 def test_outside_module_test_change_caught_by_adaptive(lci_bin: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    py = sys.executable
     test_ok = "import unittest\nclass C(unittest.TestCase):\n    def test_v(self): self.assertEqual(1, 1)\n"
     test_bad = test_ok.replace("1, 1", "1, 2")
     cfg = {
@@ -33,7 +34,7 @@ def test_outside_module_test_change_caught_by_adaptive(lci_bin: pathlib.Path, tm
                 "id": "suite",
                 "module": "app",
                 "category": "unit",
-                "command": "python -m unittest discover -s tests",
+                "command": f'"{py}" -m unittest discover -s tests',
                 "mandatory": True,
                 "deps": [],
                 "est_ms": 900,
@@ -43,7 +44,7 @@ def test_outside_module_test_change_caught_by_adaptive(lci_bin: pathlib.Path, tm
                 "id": "lib",
                 "module": "lib",
                 "category": "unit",
-                "command": "python -c \"print(1)\"",
+                "command": f'"{py}" -c "print(1)"',
                 "mandatory": True,
                 "deps": [],
                 "est_ms": 900,
@@ -76,6 +77,7 @@ def test_outside_module_test_change_caught_by_adaptive(lci_bin: pathlib.Path, tm
 
 
 def test_cold_empty_history_zero_diff_runs_mandatory_tasks(lci_bin: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    py = sys.executable
     cfg = {
         "schema_version": 1,
         "project_name": "cold-repo",
@@ -86,7 +88,7 @@ def test_cold_empty_history_zero_diff_runs_mandatory_tasks(lci_bin: pathlib.Path
                 "id": "check",
                 "module": "app",
                 "category": "unit",
-                "command": "python -c \"raise SystemExit(1)\"",
+                "command": f'"{py}" -c "raise SystemExit(1)"',
                 "mandatory": True,
                 "deps": [],
                 "est_ms": 900,
@@ -102,11 +104,12 @@ def test_cold_empty_history_zero_diff_runs_mandatory_tasks(lci_bin: pathlib.Path
 
 
 def test_missing_dep_unknown_module_bad_schema_version_rejected(lci_bin: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    py = sys.executable
     validator = _load_report_validator()
     cases = [
-        ("missing_dep", 1, [{"id": "package", "module": "app", "category": "unit", "command": "python -c \"print(1)\"", "deps": ["build"]}]),
-        ("unknown_module", 1, [{"id": "check", "module": "ghost", "category": "unit", "command": "python -c \"print(1)\"", "deps": []}]),
-        ("bad_version", 99, [{"id": "check", "module": "app", "category": "unit", "command": "python -c \"print(1)\"", "deps": []}]),
+        ("missing_dep", 1, [{"id": "package", "module": "app", "category": "unit", "command": f'"{py}" -c "print(1)"', "deps": ["build"]}]),
+        ("unknown_module", 1, [{"id": "check", "module": "ghost", "category": "unit", "command": f'"{py}" -c "print(1)"', "deps": []}]),
+        ("bad_version", 99, [{"id": "check", "module": "app", "category": "unit", "command": f'"{py}" -c "print(1)"', "deps": []}]),
     ]
     for name, sver, tasks in cases:
         cfg = {
@@ -124,6 +127,7 @@ def test_missing_dep_unknown_module_bad_schema_version_rejected(lci_bin: pathlib
 
 
 def test_unsupported_upstream_dep_blocks_downstream_task(lci_bin: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    py = sys.executable
     validator = _load_report_validator()
     cfg = {
         "schema_version": 1,
@@ -138,7 +142,7 @@ def test_unsupported_upstream_dep_blocks_downstream_task(lci_bin: pathlib.Path, 
                 "id": "build",
                 "module": "lib",
                 "category": "build",
-                "command": "python -c \"print(1)\"",
+                "command": f'"{py}" -c "print(1)"',
                 "supported_os": ["other-os"],
                 "deps": [],
                 "mandatory": True,
@@ -147,7 +151,7 @@ def test_unsupported_upstream_dep_blocks_downstream_task(lci_bin: pathlib.Path, 
                 "id": "package",
                 "module": "app",
                 "category": "package",
-                "command": "python -c \"print(2)\"",
+                "command": f'"{py}" -c "print(2)"',
                 "deps": ["build"],
                 "mandatory": True,
             },
@@ -211,6 +215,7 @@ def test_auto_detect_makefile_without_test_target_and_duplicate_id_prevention(lc
 
 
 def test_windows_deep_path_shared_worktree_cache(lci_bin: pathlib.Path, tmp_path: pathlib.Path) -> None:
+    py = sys.executable
     # Target main_repo ~165-175 chars so git succeeds while .git/lci-shared/cache/vrc/xx/<64-hex>.vrc.PID.SEQ.tmp exceeds 270 chars (> Win32 MAX_PATH 260)
     pad = max(16, 165 - len(str(tmp_path)))
     deep_base = tmp_path / ("d" * min(pad, 64)) / ("w" * max(8, pad - 64))
@@ -225,7 +230,7 @@ def test_windows_deep_path_shared_worktree_cache(lci_bin: pathlib.Path, tmp_path
                 "id": "core:unit",
                 "module": "core",
                 "category": "unit",
-                "command": "python -c \"print('ok')\"",
+                "command": f'"{py}" -c "print(\'ok\')"',
                 "deps": [],
                 "cache_policy": "hermetic_deterministic",
             }

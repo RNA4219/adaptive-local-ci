@@ -6,8 +6,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define LCI_VERSION "1.0.0"
-#define LCI_POLICY_VERSION "lci-policy-v1.0"
+#define LCI_VERSION "1.1.0"
+#define LCI_POLICY_VERSION "lci-policy-v1.1"
 #define LCI_ARENA_CANARY 0x4C43494152454E41ULL
 
 /* Deterministic Exit Codes (Section 21 & INTERFACE_CONTRACTS.md) */
@@ -395,6 +395,9 @@ typedef struct {
     const char *omission_reason;
     const char *dep_chain_desc;
     const char *non_guaranteed_scope;
+    const char *effective_command;
+    const char *sub_package_filter;
+    size_t observed_file_count;
     char task_input_hash[65];
     char cache_key[65];
     double wall_ms;
@@ -413,6 +416,8 @@ typedef struct {
     const char *strategy_used_label;
     const char *optimality_class;
     bool allow_unsound_pts;
+    bool sub_package_tests;
+    bool trace_deps;
     bool use_cache;
     bool skip_key_hash;
     bool read_only_cache;

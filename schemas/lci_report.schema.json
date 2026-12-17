@@ -82,7 +82,10 @@
               "wall_ms": { "type": "number" },
               "peak_ram_mb": { "type": "number" },
               "exit_code": { "type": "integer" },
-              "flaky_candidate": { "type": "boolean" }
+              "flaky_candidate": { "type": "boolean" },
+              "sub_package_filter": { "type": "string" },
+              "effective_command": { "type": "string" },
+              "observed_file_count": { "type": "integer", "minimum": 0 }
             }
           }
         },

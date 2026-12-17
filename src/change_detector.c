@@ -637,7 +637,7 @@ static bool resolve_git_ref_sha(const lci_project_t *proj, const char *ref_name,
         char *nl = strpbrk(r, "\r\n");
         if (nl) *nl = '\0';
         if (strlen(r) == rlen && strcmp(r, ref_name) == 0) {
-            snprintf(out_sha, 65u, "%s", line);
+            snprintf(out_sha, 65u, "%.64s", line);
             fclose(fp);
             return true;
         }
@@ -656,7 +656,7 @@ static void read_head_and_main_refs(const lci_project_t *proj, const char *expli
         if (strncmp(head_val, "ref: ", 5u) == 0) {
             resolve_git_ref_sha(proj, head_val + 5, out->head_sha);
         } else if (strlen(head_val) >= 40u) {
-            snprintf(out->head_sha, sizeof(out->head_sha), "%s", head_val);
+            snprintf(out->head_sha, sizeof(out->head_sha), "%.64s", head_val);
         }
     }
 
@@ -1267,8 +1267,8 @@ static bool check_env_inputs_changed(const lci_project_t *proj, bool commit_stat
                 if (!np) break;
                 prev = np;
             }
-            snprintf(prev[pcnt].name, sizeof(prev[pcnt].name), "%s", line);
-            snprintf(prev[pcnt].hash, sizeof(prev[pcnt].hash), "%s", tab + 1);
+            snprintf(prev[pcnt].name, sizeof(prev[pcnt].name), "%.127s", line);
+            snprintf(prev[pcnt].hash, sizeof(prev[pcnt].hash), "%.64s", tab + 1);
             pcnt++;
         }
         fclose(fp);
@@ -1572,6 +1572,7 @@ typedef struct {
     const char *rec_sha256;
 } dirc_disk_stat_t;
 
+#ifdef _WIN32
 typedef struct {
     char **items;
     size_t count;
@@ -1598,7 +1599,6 @@ static void cd_str_vec_free(cd_str_vec_t *v) {
     memset(v, 0, sizeof(*v));
 }
 
-#ifdef _WIN32
 static inline void cd_record_win32_file(
     const WIN32_FIND_DATAW *ffd,
     const char *rel,

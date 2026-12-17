@@ -1502,7 +1502,7 @@ void lci_cache_compute_key(
 
         /* Compute transitive forward module dependency digest so changes in upstream module B
            invalidate downstream module A tasks even without explicit task-level deps */
-        if (mod->dep_count > 0 && proj->module_count > 0) {
+        if ((mod->dep_count > 0 || mod->inferred_dep_count > 0) && proj->module_count > 0) {
             size_t self_idx = (size_t)(mod - proj->modules);
             bool stk_vis[64];
             size_t stk_q[64];
@@ -1524,6 +1524,13 @@ void lci_cache_compute_key(
                     const lci_module_t *um = &proj->modules[u];
                     for (size_t d = 0; d < um->dep_count; d++) {
                         int v = lci_project_find_module(proj, um->deps[d]);
+                        if (v >= 0 && (size_t)v < proj->module_count && !vis[(size_t)v]) {
+                            vis[(size_t)v] = true;
+                            bfs_q[qt++] = (size_t)v;
+                        }
+                    }
+                    for (size_t d = 0; d < um->inferred_dep_count; d++) {
+                        int v = lci_project_find_module(proj, um->inferred_deps[d]);
                         if (v >= 0 && (size_t)v < proj->module_count && !vis[(size_t)v]) {
                             vis[(size_t)v] = true;
                             bfs_q[qt++] = (size_t)v;
@@ -2182,6 +2189,7 @@ void lci_cache_store_batch_parallel(
         const lci_task_def_t *def = &proj->tasks[i];
         if (item->selected &&
             item->status == LCI_STATUS_PASSED &&
+            !item->sub_package_filter &&
             def->cache_policy != LCI_CACHE_NEVER &&
             !(def->cache_policy == LCI_CACHE_CONDITIONAL_TTL && def->ttl_seconds == 0) &&
             !item->flaky_candidate &&

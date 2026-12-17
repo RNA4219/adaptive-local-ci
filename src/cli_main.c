@@ -2,6 +2,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include "lci.h"
 
 #include <ctype.h>
@@ -46,6 +49,11 @@ static void get_self_exe_path(const char *argv0, char *out, size_t cap) {
         if (WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out, (int)cap, NULL, NULL) > 0) {
             return;
         }
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)cap;
+    if (_NSGetExecutablePath(out, &sz) == 0) {
+        return;
     }
 #else
     ssize_t len = readlink("/proc/self/exe", out, cap - 1);
@@ -186,6 +194,8 @@ typedef struct {
     bool strict;
     bool no_cache;
     bool allow_unsound_pts;
+    bool sub_package_tests;
+    bool trace_deps;
     bool fail_fast;
     bool keep_going;
     bool require_integration_ready;
@@ -229,8 +239,8 @@ static void print_usage(FILE *fp) {
         "  init        [--trust] [--force] [--json]\n"
         "  inspect     [--base <rev>] [--range <a..b>] [--json]\n"
         "  doctor      [--fast] [--strict] [--json]\n"
-        "  plan        [--fast|--adaptive|--full|--audit] [--strategy <name>] [--no-cache] [--base <rev>] [--range <a..b>] [--allow-unsound-pts] [--json]\n"
-        "  run         [--fast|--adaptive|--full|--audit] [--strategy <name>] [--no-cache] [--jobs <N>] [--timeout-ms <T>]\n"
+        "  plan        [--fast|--adaptive|--full|--audit] [--strategy <name>] [--no-cache] [--sub-package] [--base <rev>] [--range <a..b>] [--allow-unsound-pts] [--json]\n"
+        "  run         [--fast|--adaptive|--full|--audit] [--strategy <name>] [--no-cache] [--sub-package] [--trace-deps] [--trust] [--jobs <N>] [--timeout-ms <T>]\n"
         "              [--ram-budget-mb <M>] [--disk-min-mb <D>] [--fail-fast] [--keep-going] [--base <rev>] [--range <a..b>]\n"
         "              [--allow-unsound-pts] [--require-integration-ready] [--require-fresh-base] [--require-all-platforms] [--json]\n"
         "  explain     [<task_id>] [--base <rev>] [--range <a..b>] [--json]\n"
@@ -539,6 +549,17 @@ static void emit_report_envelope_begin(
             }
             if (it->status == LCI_STATUS_CACHED) {
                 lci_buf_append_str(b, ",\"omission_reason\":\"verifying_trace_cache_hit\"");
+            }
+            if (it->sub_package_filter && it->sub_package_filter[0]) {
+                lci_buf_append_str(b, ",\"sub_package_filter\":");
+                lci_buf_append_json_str(b, it->sub_package_filter);
+                if (it->effective_command && it->effective_command[0]) {
+                    lci_buf_append_str(b, ",\"effective_command\":");
+                    lci_buf_append_json_str(b, it->effective_command);
+                }
+            }
+            if (it->observed_file_count > 0) {
+                lci_buf_append_fmt(b, ",\"observed_file_count\":%zu", it->observed_file_count);
             }
             lci_buf_append_fmt(b, ",\"wall_ms\":%.3f,\"cpu_ms\":%.3f,\"peak_ram_mb\":%.3f,\"exit_code\":%d,\"failure_reason\":",
                 it->wall_ms, it->cpu_ms, it->peak_ram_mb, it->exit_code);
@@ -1207,6 +1228,8 @@ static lci_exit_code_t cmd_plan(int argc, char **argv, int start_idx, lci_cli_op
             opts->range_ref = argv[++i];
         } else if (strcmp(argv[i], "--allow-unsound-pts") == 0) {
             opts->allow_unsound_pts = true;
+        } else if (strcmp(argv[i], "--sub-package") == 0) {
+            opts->sub_package_tests = true;
         } else {
             snprintf(err, sizeof(err), "Unknown flag for plan: %s", argv[i]);
             goto usage_err;
@@ -1256,6 +1279,7 @@ static lci_exit_code_t cmd_plan(int argc, char **argv, int start_idx, lci_cli_op
     lci_plan_t plan;
     memset(&plan, 0, sizeof(plan));
     plan.read_only_cache = true;
+    plan.sub_package_tests = opts->sub_package_tests;
     double ts0 = lci_now_ms();
     lci_build_plan(&arena, &proj, &host, &delta, &journal, plan_mode, opts->strategy, use_cache, opts->allow_unsound_pts, &plan);
     double ts1 = lci_now_ms();
@@ -1395,6 +1419,12 @@ static lci_exit_code_t cmd_run(int argc, char **argv, int start_idx, lci_cli_opt
             opts->range_ref = argv[++i];
         } else if (strcmp(argv[i], "--allow-unsound-pts") == 0) {
             opts->allow_unsound_pts = true;
+        } else if (strcmp(argv[i], "--sub-package") == 0) {
+            opts->sub_package_tests = true;
+        } else if (strcmp(argv[i], "--trace-deps") == 0) {
+            opts->trace_deps = true;
+        } else if (strcmp(argv[i], "--trust") == 0) {
+            opts->trust = true;
         } else if (strcmp(argv[i], "--require-integration-ready") == 0) {
             opts->require_integration_ready = true;
         } else if (strcmp(argv[i], "--require-fresh-base") == 0) {
@@ -1435,7 +1465,10 @@ static lci_exit_code_t cmd_run(int argc, char **argv, int start_idx, lci_cli_opt
         proj.budgets.default_timeout_ms = opts->timeout_ms;
     }
 
-    /* Security gate: never execute commands in an untrusted repository */
+    /* Security gate: never execute commands in an untrusted repository unless explicitly trusted */
+    if (opts->trust) {
+        proj.trusted = true;
+    }
     if (!proj.trusted) {
         lci_plan_t blocked_plan;
         memset(&blocked_plan, 0, sizeof(blocked_plan));
@@ -1544,6 +1577,8 @@ static lci_exit_code_t cmd_run(int argc, char **argv, int start_idx, lci_cli_opt
 
     lci_plan_t plan;
     memset(&plan, 0, sizeof(plan));
+    plan.sub_package_tests = opts->sub_package_tests;
+    plan.trace_deps = opts->trace_deps;
     bool use_cache = !opts->no_cache && (opts->mode != LCI_MODE_FULL) && (opts->mode != LCI_MODE_AUDIT);
     lci_mode_t initial_mode = (opts->mode == LCI_MODE_AUDIT) ? LCI_MODE_ADAPTIVE : opts->mode;
 
@@ -2528,7 +2563,7 @@ static lci_exit_code_t cmd_benchmark(int argc, char **argv, int start_idx, lci_c
 
     if (opts->lifecycle_runs > 0) {
         double lc0 = lci_now_ms();
-        char bench_root[512];
+        char bench_root[560];
         snprintf(bench_root, sizeof(bench_root), "%s/tmp/bench_lifecycle", proj.state_local_dir);
         lci_normalize_rel_path(bench_root);
         rm_tree_recursive(bench_root);

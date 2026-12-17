@@ -51,7 +51,7 @@ def main() -> int:
         cc,
         "-std=c11",
         "-O3",
-        "-s",
+        *([] if sys.platform == "darwin" else ["-s"]),
         "-Wall",
         "-Wextra",
         "-Werror",

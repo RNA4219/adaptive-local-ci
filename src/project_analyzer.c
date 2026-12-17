@@ -56,16 +56,18 @@ static bool resolve_abs_path(const char *in_path, char *out_buf, size_t out_cap)
 #else
     char tmp[1024];
     if (realpath(in_path, tmp) != NULL) {
-        snprintf(out_buf, out_cap, "%s", tmp);
+        snprintf(out_buf, out_cap, "%.*s", (int)(out_cap - 1u), tmp);
     } else {
         if (is_abs_path(in_path)) {
-            snprintf(out_buf, out_cap, "%s", in_path);
+            snprintf(out_buf, out_cap, "%.*s", (int)(out_cap - 1u), in_path);
         } else {
             char cwd[512];
             if (getcwd(cwd, sizeof(cwd)) != NULL) {
-                snprintf(out_buf, out_cap, "%s/%s", cwd, in_path);
+                char joined[1536];
+                snprintf(joined, sizeof(joined), "%s/%s", cwd, in_path);
+                snprintf(out_buf, out_cap, "%.*s", (int)(out_cap - 1u), joined);
             } else {
-                snprintf(out_buf, out_cap, "%s", in_path);
+                snprintf(out_buf, out_cap, "%.*s", (int)(out_cap - 1u), in_path);
             }
         }
     }
@@ -184,8 +186,8 @@ bool lci_project_discover_paths(const char *repo_arg, const char *config_arg, co
     if (lci_dir_exists(dot_git)) {
         proj->has_git = true;
         proj->is_worktree = false;
-        snprintf(proj->git_dir, sizeof(proj->git_dir), "%s", dot_git);
-        snprintf(proj->git_common_dir, sizeof(proj->git_common_dir), "%s", dot_git);
+        snprintf(proj->git_dir, sizeof(proj->git_dir), "%.*s", (int)(sizeof(proj->git_dir) - 1u), dot_git);
+        snprintf(proj->git_common_dir, sizeof(proj->git_common_dir), "%.*s", (int)(sizeof(proj->git_common_dir) - 1u), dot_git);
     } else if (lci_file_exists(dot_git)) {
         char line[600];
         if (read_small_trimmed_file(dot_git, line, sizeof(line))) {
@@ -1100,6 +1102,43 @@ static void populate_inferred_deps_and_langs(lci_arena_t *a, lci_project_t *proj
         }
     }
 
+    /* Merge dynamically observed cross-module file-access edges (.lci/index/observed_deps.tsv) */
+    if (proj->module_count > 0 && proj->state_local_dir[0]) {
+        char obs_path[560];
+        join_path(obs_path, sizeof(obs_path), proj->state_local_dir, "index/observed_deps.tsv");
+        size_t obs_len = 0;
+        char *obs_text = lci_read_file_arena(a, obs_path, &obs_len);
+        if (obs_text && obs_len > 0) {
+            char *p = obs_text;
+            char *end = obs_text + obs_len;
+            while (p < end) {
+                char *nl = strchr(p, '\n');
+                size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                while (ll > 0 && p[ll - 1u] == '\r') ll--;
+                p[ll] = '\0';
+                char *tab = strchr(p, '\t');
+                if (tab && tab > p && tab[1] != '\0' && p[0] != '#') {
+                    *tab = '\0';
+                    const char *src_mod = p;
+                    const char *dep_mod = tab + 1;
+                    int sm = lci_project_find_module(proj, src_mod);
+                    int dm = lci_project_find_module(proj, dep_mod);
+                    if (sm >= 0 && dm >= 0 && sm != dm) {
+                        lci_module_t *m = &proj->modules[sm];
+                        if (!str_in_list(m->deps, m->dep_count, dep_mod) &&
+                            !str_in_list(m->inferred_deps, m->inferred_dep_count, dep_mod)) {
+                            const char **nd = (const char **)lci_arena_alloc(a, (m->inferred_dep_count + 1u) * sizeof(const char *));
+                            for (size_t k = 0; k < m->inferred_dep_count; k++) nd[k] = m->inferred_deps[k];
+                            nd[m->inferred_dep_count++] = lci_arena_strdup(a, dep_mod);
+                            m->inferred_deps = nd;
+                        }
+                    }
+                }
+                p = nl ? (nl + 1) : end;
+            }
+        }
+    }
+
     /* Advisory check: multi-worktree Rust Cargo.toml without CARGO_TARGET_DIR */
     bool has_rust = false;
     char root_cargo[560];
@@ -1130,18 +1169,48 @@ static void populate_inferred_deps_and_langs(lci_arena_t *a, lci_project_t *proj
 }
 
 /* =========================================================================
- * 5. Deterministic Auto-Detection (No lci.json) + Cached Layout
+ * 5. Deterministic Auto-Detection (No lci.json) + Workspace Analyzers
  * ========================================================================= */
 
+enum {
+    LCI_AUTO_MAX_MODS = 128,
+    LCI_AUTO_MAX_TASKS = 256
+};
+
 typedef struct {
-    lci_module_t mods[64];
+    lci_module_t mods[LCI_AUTO_MAX_MODS];
     size_t mod_count;
-    lci_task_def_t tasks[128];
+    const char *mod_pkg_names[LCI_AUTO_MAX_MODS]; /* Cargo crate / npm pkg / Go module import path */
+    lci_task_def_t tasks[LCI_AUTO_MAX_TASKS];
     size_t task_count;
     lci_sha256_ctx_t manifest_ctx;
 } auto_detect_acc_t;
 
-static void add_auto_module_and_task(
+static int auto_find_mod_by_id(const auto_detect_acc_t *acc, const char *id) {
+    if (!acc || !id || !id[0]) return -1;
+    for (size_t i = 0; i < acc->mod_count; i++) {
+        if (acc->mods[i].id && strcmp(acc->mods[i].id, id) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int auto_find_mod_by_path(const auto_detect_acc_t *acc, const char *rel_path) {
+    if (!acc || !rel_path || !rel_path[0]) return -1;
+    for (size_t i = 0; i < acc->mod_count; i++) {
+        if (acc->mods[i].path && strcmp(acc->mods[i].path, rel_path) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int auto_find_mod_by_pkg(const auto_detect_acc_t *acc, const char *pkg_name) {
+    if (!acc || !pkg_name || !pkg_name[0]) return -1;
+    for (size_t i = 0; i < acc->mod_count; i++) {
+        if (acc->mod_pkg_names[i] && strcmp(acc->mod_pkg_names[i], pkg_name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int auto_ensure_module(
     lci_arena_t *a,
     auto_detect_acc_t *acc,
     const char *id,
@@ -1149,40 +1218,64 @@ static void add_auto_module_and_task(
     const char *lang,
     const char *lockfile,
     const char *build_file,
+    lci_confidence_t conf,
+    const char *pkg_name
+) {
+    int existing = auto_find_mod_by_id(acc, id);
+    if (existing >= 0) {
+        if (pkg_name && pkg_name[0] && !acc->mod_pkg_names[existing]) {
+            acc->mod_pkg_names[existing] = lci_arena_strdup(a, pkg_name);
+        }
+        return existing;
+    }
+    if (acc->mod_count >= LCI_AUTO_MAX_MODS) return -1;
+    size_t idx = acc->mod_count++;
+    lci_module_t *m = &acc->mods[idx];
+    memset(m, 0, sizeof(*m));
+    m->id = lci_arena_strdup(a, id);
+    m->path = lci_arena_strdup(a, rel_path);
+    m->language = lci_arena_strdup(a, lang);
+    m->dep_confidence = conf;
+    acc->mod_pkg_names[idx] = (pkg_name && pkg_name[0]) ? lci_arena_strdup(a, pkg_name) : NULL;
+    if (lockfile && lockfile[0]) {
+        m->lockfiles = (const char **)lci_arena_alloc(a, sizeof(const char *));
+        m->lockfiles[0] = lci_arena_strdup(a, lockfile);
+        m->lockfile_count = 1u;
+    }
+    if (build_file && build_file[0]) {
+        m->build_files = (const char **)lci_arena_alloc(a, sizeof(const char *));
+        m->build_files[0] = lci_arena_strdup(a, build_file);
+        m->build_file_count = 1u;
+    }
+    return (int)idx;
+}
+
+static void auto_add_module_dep(lci_arena_t *a, auto_detect_acc_t *acc, int mod_idx, const char *dep_id) {
+    if (!acc || mod_idx < 0 || (size_t)mod_idx >= acc->mod_count || !dep_id || !dep_id[0]) return;
+    lci_module_t *m = &acc->mods[mod_idx];
+    if (m->id && strcmp(m->id, dep_id) == 0) return;
+    for (size_t i = 0; i < m->dep_count; i++) {
+        if (m->deps[i] && strcmp(m->deps[i], dep_id) == 0) return;
+    }
+    const char **nd = (const char **)lci_arena_alloc(a, (m->dep_count + 1u) * sizeof(const char *));
+    for (size_t i = 0; i < m->dep_count; i++) nd[i] = m->deps[i];
+    nd[m->dep_count++] = lci_arena_strdup(a, dep_id);
+    m->deps = nd;
+}
+
+static void add_auto_task_only(
+    lci_arena_t *a,
+    auto_detect_acc_t *acc,
+    const char *id,
+    const char *workdir,
+    const char *lang,
     const char *task_suffix,
     const char *category,
     const char *command,
     const char *excl_res,
     uint32_t est_ms
 ) {
-    if (acc->mod_count >= 64u || acc->task_count >= 128u) return;
-
-    int existing_mod = -1;
-    for (size_t i = 0; i < acc->mod_count; i++) {
-        if (strcmp(acc->mods[i].id, id) == 0) {
-            existing_mod = (int)i;
-            break;
-        }
-    }
-    if (existing_mod < 0) {
-        lci_module_t *m = &acc->mods[acc->mod_count++];
-        memset(m, 0, sizeof(*m));
-        m->id = lci_arena_strdup(a, id);
-        m->path = lci_arena_strdup(a, rel_path);
-        m->language = lci_arena_strdup(a, lang);
-        m->dep_confidence = LCI_CONF_ESTIMATED;
-        if (lockfile && lockfile[0]) {
-            m->lockfiles = (const char **)lci_arena_alloc(a, sizeof(const char *));
-            m->lockfiles[0] = lci_arena_strdup(a, lockfile);
-            m->lockfile_count = 1u;
-        }
-        if (build_file && build_file[0]) {
-            m->build_files = (const char **)lci_arena_alloc(a, sizeof(const char *));
-            m->build_files[0] = lci_arena_strdup(a, build_file);
-            m->build_file_count = 1u;
-        }
-    }
-
+    if (acc->task_count >= LCI_AUTO_MAX_TASKS) return;
     lci_task_def_t *t = &acc->tasks[acc->task_count++];
     memset(t, 0, sizeof(*t));
     char tid[160];
@@ -1212,13 +1305,960 @@ static void add_auto_module_and_task(
     t->module_id = lci_arena_strdup(a, id);
     t->category = lci_arena_strdup(a, category);
     t->command = lci_arena_strdup(a, command);
-    t->workdir = lci_arena_strdup(a, rel_path);
+    t->workdir = lci_arena_strdup(a, workdir ? workdir : ".");
     t->mandatory = true;
     t->tier = 1;
     t->cache_policy = LCI_CACHE_HERMETIC;
     t->exclusive_resource = excl_res ? lci_arena_strdup(a, excl_res) : NULL;
     t->est_ms = est_ms;
     t->est_ram_mb = 128u;
+}
+
+static void add_auto_module_and_task(
+    lci_arena_t *a,
+    auto_detect_acc_t *acc,
+    const char *id,
+    const char *rel_path,
+    const char *lang,
+    const char *lockfile,
+    const char *build_file,
+    const char *task_suffix,
+    const char *category,
+    const char *command,
+    const char *excl_res,
+    uint32_t est_ms
+) {
+    if (auto_ensure_module(a, acc, id, rel_path, lang, lockfile, build_file, LCI_CONF_ESTIMATED, NULL) < 0) return;
+    add_auto_task_only(a, acc, id, rel_path, lang, task_suffix, category, command, excl_res, est_ms);
+}
+
+static void auto_hash_manifest(auto_detect_acc_t *acc, const char *abs_path) {
+    char hex[65];
+    if (lci_sha256_file_hex(abs_path, hex, NULL)) {
+        lci_sha256_update(&acc->manifest_ctx, abs_path, strlen(abs_path));
+        lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+    }
+}
+
+static void auto_sanitize_mod_id(const char *raw, char *out, size_t cap) {
+    if (!raw || !out || cap < 2u) return;
+    size_t w = 0;
+    for (size_t i = 0; raw[i] != '\0' && w + 1u < cap; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (isalnum(c) || c == '_' || c == '-' || c == '.') {
+            out[w++] = (char)c;
+        } else if (c == '/' || c == '\\') {
+            if (w > 0 && out[w - 1u] != '-') out[w++] = '-';
+        }
+    }
+    while (w > 0 && (out[w - 1u] == '-' || out[w - 1u] == '.')) w--;
+    if (w == 0) {
+        snprintf(out, cap, "mod");
+    } else {
+        out[w] = '\0';
+    }
+}
+
+static void auto_resolve_rel_dir(const char *base_rel, const char *rel_target, char *out, size_t cap) {
+    char combined[512];
+    if (!base_rel || !base_rel[0] || strcmp(base_rel, ".") == 0) {
+        snprintf(combined, sizeof(combined), "%s", rel_target ? rel_target : ".");
+    } else {
+        snprintf(combined, sizeof(combined), "%s/%s", base_rel, rel_target ? rel_target : "");
+    }
+    const char *segs[64];
+    size_t seg_lens[64];
+    size_t sc = 0;
+    const char *p = combined;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/' && *p != '\\') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1u && start[0] == '.') continue;
+        if (len == 2u && start[0] == '.' && start[1] == '.') {
+            if (sc > 0) sc--;
+            continue;
+        }
+        if (sc < 64u) {
+            segs[sc] = start;
+            seg_lens[sc] = len;
+            sc++;
+        }
+    }
+    if (sc == 0) {
+        snprintf(out, cap, ".");
+        return;
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < sc && w + 2u < cap; i++) {
+        if (i > 0) out[w++] = '/';
+        size_t take = seg_lens[i];
+        if (w + take >= cap) take = cap - 1u - w;
+        memcpy(out + w, segs[i], take);
+        w += take;
+    }
+    out[w] = '\0';
+}
+
+static bool auto_glob_match_simple(const char *pat, const char *str) {
+    if (!pat || !str) return false;
+    const char *star = strchr(pat, '*');
+    if (!star) return strcmp(pat, str) == 0;
+    size_t pre = (size_t)(star - pat);
+    const char *suf = star + 1;
+    while (*suf == '*') suf++;
+    size_t slen = strlen(str);
+    size_t suflen = strlen(suf);
+    if (slen < pre + suflen) return false;
+    if (pre > 0 && strncmp(pat, str, pre) != 0) return false;
+    if (suflen > 0 && strcmp(str + slen - suflen, suf) != 0) return false;
+    return true;
+}
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} auto_str_list_t;
+
+static void auto_str_list_push_unique(auto_str_list_t *list, const char *s) {
+    if (!list || !s || !s[0]) return;
+    for (size_t i = 0; i < list->count; i++) {
+        if (strcmp(list->items[i], s) == 0) return;
+    }
+    if (list->count >= list->cap) {
+        size_t ncap = list->cap > 0 ? list->cap * 2u : 16u;
+        char **ni = (char **)realloc(list->items, ncap * sizeof(char *));
+        if (!ni) return;
+        list->items = ni;
+        list->cap = ncap;
+    }
+    size_t n = strlen(s);
+    char *cp = (char *)malloc(n + 1u);
+    if (!cp) return;
+    memcpy(cp, s, n + 1u);
+    list->items[list->count++] = cp;
+}
+
+static void auto_str_list_free(auto_str_list_t *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->count; i++) free(list->items[i]);
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+static void auto_expand_dir_glob(const char *repo_root, const char *raw_pat, auto_str_list_t *out) {
+    if (!repo_root || !raw_pat || !raw_pat[0]) return;
+    char pat[256];
+    snprintf(pat, sizeof(pat), "%s", raw_pat);
+    for (size_t i = 0; pat[i]; i++) if (pat[i] == '\\') pat[i] = '/';
+    const char *p = pat;
+    while (p[0] == '.' && p[1] == '/') p += 2;
+    size_t plen = strlen(p);
+    while (plen > 1u && p[plen - 1u] == '/') plen--;
+    char clean[256];
+    if (plen >= sizeof(clean)) plen = sizeof(clean) - 1u;
+    memcpy(clean, p, plen);
+    clean[plen] = '\0';
+
+    const char *star = strchr(clean, '*');
+    if (!star) {
+        char abs_p[640];
+        join_path(abs_p, sizeof(abs_p), repo_root, clean);
+        if (lci_dir_exists(abs_p)) {
+            auto_str_list_push_unique(out, clean);
+        }
+        return;
+    }
+
+    /* Split at first segment containing '*' -> prefix_dir / seg_pat / tail_suffix */
+    const char *seg_start = star;
+    while (seg_start > clean && seg_start[-1] != '/') seg_start--;
+    const char *seg_end = strchr(star, '/');
+    char prefix[256];
+    if (seg_start > clean) {
+        size_t pre_len = (size_t)(seg_start - clean - 1);
+        if (pre_len >= sizeof(prefix)) pre_len = sizeof(prefix) - 1u;
+        memcpy(prefix, clean, pre_len);
+        prefix[pre_len] = '\0';
+    } else {
+        snprintf(prefix, sizeof(prefix), ".");
+    }
+    char seg_pat[128];
+    size_t slen = seg_end ? (size_t)(seg_end - seg_start) : strlen(seg_start);
+    if (slen >= sizeof(seg_pat)) slen = sizeof(seg_pat) - 1u;
+    memcpy(seg_pat, seg_start, slen);
+    seg_pat[slen] = '\0';
+    const char *tail = (seg_end && seg_end[1]) ? (seg_end + 1) : NULL;
+
+    char abs_pre[640];
+    join_path(abs_pre, sizeof(abs_pre), repo_root, prefix);
+    if (!lci_dir_exists(abs_pre)) return;
+
+#ifdef _WIN32
+    char search[680];
+    snprintf(search, sizeof(search), "%s/*", abs_pre);
+    wchar_t wsearch[680];
+    if (MultiByteToWideChar(CP_UTF8, 0, search, -1, wsearch, 680) <= 0) return;
+    WIN32_FIND_DATAW ffd;
+    HANDLE h = FindFirstFileW(wsearch, &ffd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        char name[256];
+        if (WideCharToMultiByte(CP_UTF8, 0, ffd.cFileName, -1, name, (int)sizeof(name), NULL, NULL) <= 0) continue;
+        if (is_skip_dir_name(name)) continue;
+        if (!auto_glob_match_simple(seg_pat, name)) continue;
+        char next_rel[540];
+        if (strcmp(prefix, ".") == 0) snprintf(next_rel, sizeof(next_rel), "%s", name);
+        else snprintf(next_rel, sizeof(next_rel), "%s/%s", prefix, name);
+        if (tail) {
+            char next_pat[768];
+            snprintf(next_pat, sizeof(next_pat), "%s/%s", next_rel, tail);
+            auto_expand_dir_glob(repo_root, next_pat, out);
+        } else {
+            auto_str_list_push_unique(out, next_rel);
+        }
+    } while (FindNextFileW(h, &ffd));
+    FindClose(h);
+#else
+    DIR *dp = opendir(abs_pre);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (is_skip_dir_name(de->d_name)) continue;
+        if (!auto_glob_match_simple(seg_pat, de->d_name)) continue;
+        char sub_abs[680];
+        join_path(sub_abs, sizeof(sub_abs), abs_pre, de->d_name);
+        struct stat st;
+        if (lstat(sub_abs, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        char next_rel[540];
+        if (strcmp(prefix, ".") == 0) snprintf(next_rel, sizeof(next_rel), "%s", de->d_name);
+        else snprintf(next_rel, sizeof(next_rel), "%s/%s", prefix, de->d_name);
+        if (tail) {
+            char next_pat[768];
+            snprintf(next_pat, sizeof(next_pat), "%s/%s", next_rel, tail);
+            auto_expand_dir_glob(repo_root, next_pat, out);
+        } else {
+            auto_str_list_push_unique(out, next_rel);
+        }
+    }
+    closedir(dp);
+#endif
+}
+
+static bool auto_is_excluded(const char *rel, const auto_str_list_t *excl) {
+    if (!excl || excl->count == 0) return false;
+    for (size_t i = 0; i < excl->count; i++) {
+        if (auto_glob_match_simple(excl->items[i], rel)) return true;
+    }
+    return false;
+}
+
+/* Parse TOML quoted strings from a key = ["a", "b"] array inside a specific [section] */
+static bool toml_extract_section_string_array(const char *text, const char *section, const char *key, auto_str_list_t *out) {
+    if (!text || !section || !key || !out) return false;
+    bool in_sec = false;
+    bool in_arr = false;
+    bool found_any = false;
+    size_t klen = strlen(key);
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        while (llen > 0 && (p[llen - 1u] == '\r' || p[llen - 1u] == ' ' || p[llen - 1u] == '\t')) llen--;
+        const char *s = p;
+        while (llen > 0 && (*s == ' ' || *s == '\t')) { s++; llen--; }
+        if (llen > 0 && s[0] != '#') {
+            if (!in_arr && s[0] == '[') {
+                const char *rb = memchr(s, ']', llen);
+                if (rb) {
+                    size_t slen = (size_t)(rb - s - 1);
+                    in_sec = (slen == strlen(section) && strncmp(s + 1, section, slen) == 0);
+                }
+            } else if (in_sec) {
+                const char *scan = NULL;
+                size_t scan_len = 0;
+                if (!in_arr) {
+                    if (llen > klen && strncmp(s, key, klen) == 0) {
+                        const char *eq = s + klen;
+                        while (eq < s + llen && (*eq == ' ' || *eq == '\t')) eq++;
+                        if (eq < s + llen && *eq == '=') {
+                            const char *lb = memchr(eq, '[', (size_t)((s + llen) - eq));
+                            if (lb) {
+                                in_arr = true;
+                                scan = lb + 1;
+                                scan_len = (size_t)((s + llen) - scan);
+                            }
+                        }
+                    }
+                } else {
+                    scan = s;
+                    scan_len = llen;
+                }
+                if (in_arr && scan) {
+                    for (size_t i = 0; i < scan_len; i++) {
+                        if (scan[i] == '#') break;
+                        if (scan[i] == ']') { in_arr = false; break; }
+                        if (scan[i] == '"' || scan[i] == '\'') {
+                            char q = scan[i++];
+                            size_t start = i;
+                            while (i < scan_len && scan[i] != q) i++;
+                            if (i > start && i < scan_len) {
+                                char val[256];
+                                size_t vl = i - start;
+                                if (vl >= sizeof(val)) vl = sizeof(val) - 1u;
+                                memcpy(val, scan + start, vl);
+                                val[vl] = '\0';
+                                auto_str_list_push_unique(out, val);
+                                found_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p = nl ? (nl + 1) : (p + llen);
+        if (!nl) break;
+    }
+    return found_any;
+}
+
+static bool toml_has_section(const char *text, const char *section) {
+    if (!text || !section) return false;
+    size_t slen = strlen(section);
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        const char *s = p;
+        while (llen > 0 && (*s == ' ' || *s == '\t')) { s++; llen--; }
+        if (llen >= slen + 2u && s[0] == '[' && strncmp(s + 1, section, slen) == 0 && s[1 + slen] == ']') {
+            return true;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool toml_extract_section_string_val(const char *text, const char *section, const char *key, char *out, size_t cap) {
+    if (!text || !section || !key || !out || cap < 2u) return false;
+    bool in_sec = false;
+    size_t klen = strlen(key);
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        const char *s = p;
+        while (llen > 0 && (*s == ' ' || *s == '\t')) { s++; llen--; }
+        if (llen > 0 && s[0] == '[') {
+            const char *rb = memchr(s, ']', llen);
+            if (rb) {
+                size_t slen = (size_t)(rb - s - 1);
+                in_sec = (slen == strlen(section) && strncmp(s + 1, section, slen) == 0);
+            }
+        } else if (in_sec && llen > klen && strncmp(s, key, klen) == 0) {
+            const char *eq = s + klen;
+            while (eq < s + llen && (*eq == ' ' || *eq == '\t')) eq++;
+            if (eq < s + llen && *eq == '=') {
+                eq++;
+                while (eq < s + llen && (*eq == ' ' || *eq == '\t')) eq++;
+                if (eq < s + llen && (*eq == '"' || *eq == '\'')) {
+                    char q = *eq++;
+                    const char *endq = memchr(eq, q, (size_t)((s + llen) - eq));
+                    if (endq) {
+                        size_t vl = (size_t)(endq - eq);
+                        if (vl >= cap) vl = cap - 1u;
+                        memcpy(out, eq, vl);
+                        out[vl] = '\0';
+                        return true;
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+/* 5a. Cargo Workspace Analyzer (virtual & mixed workspaces, glob members, path/workspace deps) */
+static bool analyze_cargo_workspace(lci_arena_t *a, const char *repo_root, auto_detect_acc_t *acc) {
+    char root_toml[640];
+    join_path(root_toml, sizeof(root_toml), repo_root, "Cargo.toml");
+    if (!lci_file_exists(root_toml)) return false;
+
+    size_t tlen = 0;
+    char *text = lci_read_file_arena(a, root_toml, &tlen);
+    if (!text || !toml_has_section(text, "workspace")) return false;
+
+    auto_str_list_t raw_members = {0};
+    auto_str_list_t raw_excludes = {0};
+    toml_extract_section_string_array(text, "workspace", "members", &raw_members);
+    toml_extract_section_string_array(text, "workspace", "exclude", &raw_excludes);
+    if (raw_members.count == 0) {
+        auto_str_list_free(&raw_members);
+        auto_str_list_free(&raw_excludes);
+        return false;
+    }
+
+    auto_hash_manifest(acc, root_toml);
+    char root_lock[640];
+    join_path(root_lock, sizeof(root_lock), repo_root, "Cargo.lock");
+    const char *lock_rel = lci_file_exists(root_lock) ? "Cargo.lock" : "";
+
+    auto_str_list_t member_dirs = {0};
+    for (size_t i = 0; i < raw_members.count; i++) {
+        auto_expand_dir_glob(repo_root, raw_members.items[i], &member_dirs);
+    }
+
+    bool has_root_pkg = toml_has_section(text, "package");
+    if (has_root_pkg) {
+        auto_str_list_push_unique(&member_dirs, ".");
+    }
+
+    /* Pass 1: register all workspace member crates */
+    int member_mod_indices[LCI_AUTO_MAX_MODS];
+    size_t m_added = 0;
+    for (size_t i = 0; i < member_dirs.count && m_added < LCI_AUTO_MAX_MODS; i++) {
+        const char *mdir = member_dirs.items[i];
+        if (auto_is_excluded(mdir, &raw_excludes)) continue;
+        char mtoml[640];
+        if (strcmp(mdir, ".") == 0) snprintf(mtoml, sizeof(mtoml), "%s", root_toml);
+        else {
+            char mabs[600];
+            join_path(mabs, sizeof(mabs), repo_root, mdir);
+            join_path(mtoml, sizeof(mtoml), mabs, "Cargo.toml");
+        }
+        if (!lci_file_exists(mtoml)) continue;
+        auto_hash_manifest(acc, mtoml);
+        size_t mlen = 0;
+        char *mtext = lci_read_file_arena(a, mtoml, &mlen);
+        char pkg_name[128] = {0};
+        if (!mtext || !toml_extract_section_string_val(mtext, "package", "name", pkg_name, sizeof(pkg_name))) {
+            auto_sanitize_mod_id(path_basename_ptr(mdir), pkg_name, sizeof(pkg_name));
+        }
+        char mod_id[128];
+        auto_sanitize_mod_id(pkg_name, mod_id, sizeof(mod_id));
+        char build_rel[256];
+        if (strcmp(mdir, ".") == 0) snprintf(build_rel, sizeof(build_rel), "Cargo.toml");
+        else snprintf(build_rel, sizeof(build_rel), "%s/Cargo.toml", mdir);
+
+        int midx = auto_ensure_module(a, acc, mod_id, mdir, "rust", lock_rel, build_rel, LCI_CONF_KNOWN, pkg_name);
+        if (midx >= 0) {
+            char cmd_check[256];
+            char cmd_test[256];
+            snprintf(cmd_check, sizeof(cmd_check), "cargo check -p %s", pkg_name);
+            snprintf(cmd_test, sizeof(cmd_test), "cargo test -p %s", pkg_name);
+            add_auto_task_only(a, acc, mod_id, ".", "rust", "check", "build", cmd_check, "cargo_target", 1200u);
+            add_auto_task_only(a, acc, mod_id, ".", "rust", "unit", "unit", cmd_test, "cargo_target", 1500u);
+            member_mod_indices[m_added++] = midx;
+        }
+    }
+
+    /* Pass 2: parse [dependencies] / [dev-dependencies] / [build-dependencies] for inter-crate edges */
+    for (size_t k = 0; k < m_added; k++) {
+        int midx = member_mod_indices[k];
+        const lci_module_t *m = &acc->mods[midx];
+        char mtoml[640];
+        join_path(mtoml, sizeof(mtoml), repo_root, m->build_files[0]);
+        size_t mlen = 0;
+        char *mtext = lci_read_file_arena(a, mtoml, &mlen);
+        if (!mtext) continue;
+
+        bool in_dep_sec = false;
+        const char *p = mtext;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+            const char *s = p;
+            while (llen > 0 && (*s == ' ' || *s == '\t')) { s++; llen--; }
+            if (llen > 0 && s[0] != '#') {
+                if (s[0] == '[') {
+                    in_dep_sec = (strstr(s, "dependencies]") != NULL && (size_t)(strstr(s, "dependencies]") - s) < llen);
+                } else if (in_dep_sec) {
+                    const char *eq = memchr(s, '=', llen);
+                    if (eq && eq > s) {
+                        char dep_key[128];
+                        size_t kl = (size_t)(eq - s);
+                        while (kl > 0 && (s[kl - 1u] == ' ' || s[kl - 1u] == '\t')) kl--;
+                        if (kl >= sizeof(dep_key)) kl = sizeof(dep_key) - 1u;
+                        memcpy(dep_key, s, kl);
+                        dep_key[kl] = '\0';
+
+                        /* Check explicit path = "..." first */
+                        const char *pstr = strstr(eq, "path");
+                        bool resolved = false;
+                        if (pstr && pstr < s + llen) {
+                            const char *q1 = memchr(pstr, '"', (size_t)((s + llen) - pstr));
+                            if (q1) {
+                                const char *q2 = memchr(q1 + 1, '"', (size_t)((s + llen) - (q1 + 1)));
+                                if (q2) {
+                                    char rel_p[256];
+                                    size_t rl = (size_t)(q2 - (q1 + 1));
+                                    if (rl >= sizeof(rel_p)) rl = sizeof(rel_p) - 1u;
+                                    memcpy(rel_p, q1 + 1, rl);
+                                    rel_p[rl] = '\0';
+                                    char norm_dir[256];
+                                    auto_resolve_rel_dir(m->path, rel_p, norm_dir, sizeof(norm_dir));
+                                    int target_idx = auto_find_mod_by_path(acc, norm_dir);
+                                    if (target_idx >= 0) {
+                                        auto_add_module_dep(a, acc, midx, acc->mods[target_idx].id);
+                                        resolved = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!resolved) {
+                            int target_idx = auto_find_mod_by_pkg(acc, dep_key);
+                            if (target_idx >= 0) {
+                                auto_add_module_dep(a, acc, midx, acc->mods[target_idx].id);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+
+    auto_str_list_free(&member_dirs);
+    auto_str_list_free(&raw_members);
+    auto_str_list_free(&raw_excludes);
+    return m_added > 0;
+}
+
+/* 5b. pnpm / npm / yarn Workspace Analyzer */
+static bool analyze_js_workspace(lci_arena_t *a, const char *repo_root, auto_detect_acc_t *acc) {
+    char pnpm_ws[640];
+    char root_pkg[640];
+    join_path(pnpm_ws, sizeof(pnpm_ws), repo_root, "pnpm-workspace.yaml");
+    join_path(root_pkg, sizeof(root_pkg), repo_root, "package.json");
+
+    auto_str_list_t raw_pats = {0};
+    auto_str_list_t raw_excl = {0};
+    bool is_pnpm = false;
+
+    if (lci_file_exists(pnpm_ws)) {
+        is_pnpm = true;
+        auto_hash_manifest(acc, pnpm_ws);
+        size_t plen = 0;
+        char *ptext = lci_read_file_arena(a, pnpm_ws, &plen);
+        if (ptext) {
+            bool in_pkgs = false;
+            const char *p = ptext;
+            while (*p) {
+                const char *nl = strchr(p, '\n');
+                size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+                while (llen > 0 && (p[llen - 1u] == '\r' || p[llen - 1u] == ' ' || p[llen - 1u] == '\t')) llen--;
+                const char *s = p;
+                size_t indent = 0;
+                while (llen > 0 && (*s == ' ' || *s == '\t')) { s++; llen--; indent++; }
+                if (llen > 0 && s[0] != '#') {
+                    if (indent == 0 && strncmp(s, "packages:", 9u) == 0) {
+                        in_pkgs = true;
+                    } else if (indent == 0 && strchr(s, ':') != NULL) {
+                        in_pkgs = false;
+                    } else if (in_pkgs && s[0] == '-') {
+                        const char *v = s + 1;
+                        size_t vl = llen - 1u;
+                        while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+                        if (vl >= 2u && ((v[0] == '\'' && v[vl - 1u] == '\'') || (v[0] == '"' && v[vl - 1u] == '"'))) {
+                            v++; vl -= 2u;
+                        }
+                        if (vl > 0) {
+                            char val[256];
+                            if (vl >= sizeof(val)) vl = sizeof(val) - 1u;
+                            memcpy(val, v, vl);
+                            val[vl] = '\0';
+                            if (val[0] == '!') auto_str_list_push_unique(&raw_excl, val + 1);
+                            else auto_str_list_push_unique(&raw_pats, val);
+                        }
+                    }
+                }
+                if (!nl) break;
+                p = nl + 1;
+            }
+        }
+    }
+
+    if (raw_pats.count == 0 && lci_file_exists(root_pkg)) {
+        size_t jlen = 0;
+        char *jtext = lci_read_file_arena(a, root_pkg, &jlen);
+        const char *jerr = NULL;
+        lci_json_val_t *root = jtext ? lci_json_parse(a, jtext, jlen, &jerr) : NULL;
+        lci_json_val_t *ws = root ? lci_json_obj_get(root, "workspaces") : NULL;
+        lci_json_val_t *arr = NULL;
+        if (ws && ws->type == LCI_JSON_ARRAY) arr = ws;
+        else if (ws && ws->type == LCI_JSON_OBJECT) arr = lci_json_obj_get(ws, "packages");
+        if (arr && arr->type == LCI_JSON_ARRAY) {
+            auto_hash_manifest(acc, root_pkg);
+            for (size_t i = 0; i < arr->u.arr.count; i++) {
+                lci_json_val_t *it = arr->u.arr.items[i];
+                if (it && it->type == LCI_JSON_STRING && it->u.str[0]) {
+                    if (it->u.str[0] == '!') auto_str_list_push_unique(&raw_excl, it->u.str + 1);
+                    else auto_str_list_push_unique(&raw_pats, it->u.str);
+                }
+            }
+        }
+    }
+
+    if (raw_pats.count == 0) {
+        auto_str_list_free(&raw_pats);
+        auto_str_list_free(&raw_excl);
+        return false;
+    }
+
+    const char *pm = "npm";
+    const char *lock_rel = "";
+    char lp[640];
+    join_path(lp, sizeof(lp), repo_root, "pnpm-lock.yaml");
+    if (is_pnpm || lci_file_exists(lp)) {
+        pm = "pnpm";
+        if (lci_file_exists(lp)) lock_rel = "pnpm-lock.yaml";
+    } else {
+        join_path(lp, sizeof(lp), repo_root, "yarn.lock");
+        if (lci_file_exists(lp)) {
+            pm = "yarn";
+            lock_rel = "yarn.lock";
+        } else {
+            join_path(lp, sizeof(lp), repo_root, "package-lock.json");
+            if (lci_file_exists(lp)) lock_rel = "package-lock.json";
+        }
+    }
+
+    auto_str_list_t pkg_dirs = {0};
+    for (size_t i = 0; i < raw_pats.count; i++) {
+        auto_expand_dir_glob(repo_root, raw_pats.items[i], &pkg_dirs);
+    }
+
+    int mod_indices[LCI_AUTO_MAX_MODS];
+    lci_json_val_t *pkg_docs[LCI_AUTO_MAX_MODS];
+    size_t added = 0;
+
+    for (size_t i = 0; i < pkg_dirs.count && added < LCI_AUTO_MAX_MODS; i++) {
+        const char *pdir = pkg_dirs.items[i];
+        if (auto_is_excluded(pdir, &raw_excl)) continue;
+        char pjson[640];
+        char pabs[600];
+        join_path(pabs, sizeof(pabs), repo_root, pdir);
+        join_path(pjson, sizeof(pjson), pabs, "package.json");
+        if (!lci_file_exists(pjson)) continue;
+        auto_hash_manifest(acc, pjson);
+        size_t flen = 0;
+        char *ftext = lci_read_file_arena(a, pjson, &flen);
+        const char *ferr = NULL;
+        lci_json_val_t *doc = ftext ? lci_json_parse(a, ftext, flen, &ferr) : NULL;
+        if (!doc || doc->type != LCI_JSON_OBJECT) continue;
+
+        const char *pkg_name = lci_json_obj_str(doc, "name", path_basename_ptr(pdir));
+        char mod_id[128];
+        auto_sanitize_mod_id(pkg_name, mod_id, sizeof(mod_id));
+        char build_rel[256];
+        snprintf(build_rel, sizeof(build_rel), "%s/package.json", pdir);
+        char tsconfig[640];
+        join_path(tsconfig, sizeof(tsconfig), pabs, "tsconfig.json");
+        const char *lang = lci_file_exists(tsconfig) ? "typescript" : "javascript";
+
+        int midx = auto_ensure_module(a, acc, mod_id, pdir, lang, lock_rel, build_rel, LCI_CONF_KNOWN, pkg_name);
+        if (midx >= 0) {
+            lci_json_val_t *scripts = lci_json_obj_get(doc, "scripts");
+            bool any_task = false;
+            if (scripts && scripts->type == LCI_JSON_OBJECT) {
+                char cmd[128];
+                if (lci_json_obj_get(scripts, "build")) {
+                    snprintf(cmd, sizeof(cmd), "%s run build", pm);
+                    add_auto_task_only(a, acc, mod_id, pdir, lang, "build", "build", cmd, NULL, 800u);
+                    any_task = true;
+                }
+                if (lci_json_obj_get(scripts, "typecheck")) {
+                    snprintf(cmd, sizeof(cmd), "%s run typecheck", pm);
+                    add_auto_task_only(a, acc, mod_id, pdir, lang, "typecheck", "typecheck", cmd, NULL, 600u);
+                    any_task = true;
+                }
+                if (lci_json_obj_get(scripts, "lint")) {
+                    snprintf(cmd, sizeof(cmd), "%s run lint", pm);
+                    add_auto_task_only(a, acc, mod_id, pdir, lang, "lint", "lint", cmd, NULL, 400u);
+                    any_task = true;
+                }
+                if (lci_json_obj_get(scripts, "test")) {
+                    snprintf(cmd, sizeof(cmd), "%s test", pm);
+                    add_auto_task_only(a, acc, mod_id, pdir, lang, "unit", "unit", cmd, NULL, 600u);
+                    any_task = true;
+                }
+            }
+            if (!any_task) {
+                char cmd[128];
+                snprintf(cmd, sizeof(cmd), "%s test", pm);
+                add_auto_task_only(a, acc, mod_id, pdir, lang, "unit", "unit", cmd, NULL, 600u);
+            }
+            mod_indices[added] = midx;
+            pkg_docs[added] = doc;
+            added++;
+        }
+    }
+
+    /* Wire inter-workspace deps from dependencies / devDependencies / peerDependencies */
+    const char *dep_fields[3] = { "dependencies", "devDependencies", "peerDependencies" };
+    for (size_t i = 0; i < added; i++) {
+        int midx = mod_indices[i];
+        lci_json_val_t *doc = pkg_docs[i];
+        for (int df = 0; df < 3; df++) {
+            lci_json_val_t *dobj = lci_json_obj_get(doc, dep_fields[df]);
+            if (!dobj || dobj->type != LCI_JSON_OBJECT) continue;
+            for (size_t p = 0; p < dobj->u.obj.count; p++) {
+                const char *dep_pkg = dobj->u.obj.pairs[p].key;
+                int target = auto_find_mod_by_pkg(acc, dep_pkg);
+                if (target >= 0) {
+                    auto_add_module_dep(a, acc, midx, acc->mods[target].id);
+                }
+            }
+        }
+    }
+
+    auto_str_list_free(&pkg_dirs);
+    auto_str_list_free(&raw_pats);
+    auto_str_list_free(&raw_excl);
+    return added > 0;
+}
+
+/* 5c. Go Workspace Analyzer (go.work + go.mod module/require/replace graph) */
+static bool analyze_go_workspace(lci_arena_t *a, const char *repo_root, auto_detect_acc_t *acc) {
+    char gowork[640];
+    join_path(gowork, sizeof(gowork), repo_root, "go.work");
+    if (!lci_file_exists(gowork)) return false;
+
+    auto_hash_manifest(acc, gowork);
+    size_t wlen = 0;
+    char *wtext = lci_read_file_arena(a, gowork, &wlen);
+    if (!wtext) return false;
+
+    auto_str_list_t use_dirs = {0};
+    bool in_use_block = false;
+    const char *p = wtext;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        const char *s = p;
+        while (llen > 0 && (*s == ' ' || *s == '\t')) { s++; llen--; }
+        while (llen > 0 && (s[llen - 1u] == '\r' || s[llen - 1u] == ' ' || s[llen - 1u] == '\t')) llen--;
+        if (llen > 0 && !(llen >= 2u && s[0] == '/' && s[1] == '/')) {
+            if (!in_use_block && strncmp(s, "use", 3u) == 0 && (llen == 3u || s[3] == ' ' || s[3] == '\t' || s[3] == '(')) {
+                const char *rest = s + 3;
+                size_t rlen = llen - 3u;
+                while (rlen > 0 && (*rest == ' ' || *rest == '\t')) { rest++; rlen--; }
+                if (rlen > 0 && rest[0] == '(') {
+                    in_use_block = true;
+                } else if (rlen > 0) {
+                    char dir[256];
+                    if (rlen >= sizeof(dir)) rlen = sizeof(dir) - 1u;
+                    memcpy(dir, rest, rlen);
+                    dir[rlen] = '\0';
+                    char norm[256];
+                    auto_resolve_rel_dir(".", dir, norm, sizeof(norm));
+                    auto_str_list_push_unique(&use_dirs, norm);
+                }
+            } else if (in_use_block) {
+                if (s[0] == ')') {
+                    in_use_block = false;
+                } else {
+                    const char *end = s;
+                    while (end < s + llen && *end != ' ' && *end != '\t' && *end != '/') end++;
+                    /* Full path token up to whitespace or comment */
+                    end = s;
+                    while (end < s + llen && *end != ' ' && *end != '\t') {
+                        if (end + 1 < s + llen && end[0] == '/' && end[1] == '/') break;
+                        end++;
+                    }
+                    if (end > s) {
+                        char dir[256];
+                        size_t dl = (size_t)(end - s);
+                        if (dl >= sizeof(dir)) dl = sizeof(dir) - 1u;
+                        memcpy(dir, s, dl);
+                        dir[dl] = '\0';
+                        char norm[256];
+                        auto_resolve_rel_dir(".", dir, norm, sizeof(norm));
+                        auto_str_list_push_unique(&use_dirs, norm);
+                    }
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    int mod_indices[LCI_AUTO_MAX_MODS];
+    size_t added = 0;
+    for (size_t i = 0; i < use_dirs.count && added < LCI_AUTO_MAX_MODS; i++) {
+        const char *mdir = use_dirs.items[i];
+        char mabs[600];
+        join_path(mabs, sizeof(mabs), repo_root, mdir);
+        char gomod[640];
+        join_path(gomod, sizeof(gomod), mabs, "go.mod");
+        if (!lci_file_exists(gomod)) continue;
+        auto_hash_manifest(acc, gomod);
+        size_t mlen = 0;
+        char *mtext = lci_read_file_arena(a, gomod, &mlen);
+        char mod_import[256] = {0};
+        if (mtext) {
+            const char *mp = mtext;
+            while (*mp) {
+                const char *nl = strchr(mp, '\n');
+                size_t ll = nl ? (size_t)(nl - mp) : strlen(mp);
+                if (ll > 7u && strncmp(mp, "module ", 7u) == 0) {
+                    const char *v = mp + 7;
+                    size_t vl = ll - 7u;
+                    while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
+                    while (vl > 0 && (v[vl - 1u] == '\r' || v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) vl--;
+                    if (vl >= sizeof(mod_import)) vl = sizeof(mod_import) - 1u;
+                    memcpy(mod_import, v, vl);
+                    mod_import[vl] = '\0';
+                    break;
+                }
+                if (!nl) break;
+                mp = nl + 1;
+            }
+        }
+        char mod_id[128];
+        auto_sanitize_mod_id(strcmp(mdir, ".") == 0 ? "root" : path_basename_ptr(mdir), mod_id, sizeof(mod_id));
+        char build_rel[256];
+        char lock_rel[256] = {0};
+        if (strcmp(mdir, ".") == 0) snprintf(build_rel, sizeof(build_rel), "go.mod");
+        else snprintf(build_rel, sizeof(build_rel), "%s/go.mod", mdir);
+        char gosum[640];
+        join_path(gosum, sizeof(gosum), mabs, "go.sum");
+        if (lci_file_exists(gosum)) {
+            if (strcmp(mdir, ".") == 0) snprintf(lock_rel, sizeof(lock_rel), "go.sum");
+            else snprintf(lock_rel, sizeof(lock_rel), "%s/go.sum", mdir);
+        }
+        int midx = auto_ensure_module(a, acc, mod_id, mdir, "go", lock_rel, build_rel, LCI_CONF_KNOWN, mod_import);
+        if (midx >= 0) {
+            add_auto_task_only(a, acc, mod_id, mdir, "go", "vet", "lint", "go vet ./...", NULL, 400u);
+            add_auto_task_only(a, acc, mod_id, mdir, "go", "unit", "unit", "go test ./...", NULL, 600u);
+            mod_indices[added++] = midx;
+        }
+    }
+
+    /* Resolve inter-module deps from require / replace lines in each go.mod */
+    for (size_t i = 0; i < added; i++) {
+        int midx = mod_indices[i];
+        const lci_module_t *m = &acc->mods[midx];
+        char gomod[640];
+        join_path(gomod, sizeof(gomod), repo_root, m->build_files[0]);
+        size_t mlen = 0;
+        char *mtext = lci_read_file_arena(a, gomod, &mlen);
+        if (!mtext) continue;
+        for (size_t j = 0; j < added; j++) {
+            if (j == i) continue;
+            int oidx = mod_indices[j];
+            const char *oimp = acc->mod_pkg_names[oidx];
+            if (oimp && oimp[0] && strstr(mtext, oimp) != NULL) {
+                auto_add_module_dep(a, acc, midx, acc->mods[oidx].id);
+            }
+        }
+    }
+
+    auto_str_list_free(&use_dirs);
+    return added > 0;
+}
+
+/* 5d. Python / uv Workspace Analyzer */
+static bool analyze_python_workspace(lci_arena_t *a, const char *repo_root, auto_detect_acc_t *acc) {
+    char root_pyp[640];
+    join_path(root_pyp, sizeof(root_pyp), repo_root, "pyproject.toml");
+    if (!lci_file_exists(root_pyp)) return false;
+
+    size_t tlen = 0;
+    char *text = lci_read_file_arena(a, root_pyp, &tlen);
+    if (!text) return false;
+
+    auto_str_list_t raw_members = {0};
+    auto_str_list_t raw_excl = {0};
+    toml_extract_section_string_array(text, "tool.uv.workspace", "members", &raw_members);
+    toml_extract_section_string_array(text, "tool.uv.workspace", "exclude", &raw_excl);
+    if (raw_members.count == 0) {
+        auto_str_list_free(&raw_members);
+        auto_str_list_free(&raw_excl);
+        return false;
+    }
+
+    auto_hash_manifest(acc, root_pyp);
+    char uv_lock[640];
+    join_path(uv_lock, sizeof(uv_lock), repo_root, "uv.lock");
+    bool has_uv_lock = lci_file_exists(uv_lock);
+    const char *lock_rel = has_uv_lock ? "uv.lock" : "";
+    const char *pytest_cmd = has_uv_lock ? "uv run pytest" : "python -m pytest";
+
+    auto_str_list_t mdirs = {0};
+    for (size_t i = 0; i < raw_members.count; i++) {
+        auto_expand_dir_glob(repo_root, raw_members.items[i], &mdirs);
+    }
+
+    int mod_indices[LCI_AUTO_MAX_MODS];
+    size_t added = 0;
+    for (size_t i = 0; i < mdirs.count && added < LCI_AUTO_MAX_MODS; i++) {
+        const char *mdir = mdirs.items[i];
+        if (auto_is_excluded(mdir, &raw_excl)) continue;
+        char mabs[600];
+        join_path(mabs, sizeof(mabs), repo_root, mdir);
+        char mpyp[640];
+        join_path(mpyp, sizeof(mpyp), mabs, "pyproject.toml");
+        if (!lci_file_exists(mpyp)) continue;
+        auto_hash_manifest(acc, mpyp);
+        size_t mlen = 0;
+        char *mtext = lci_read_file_arena(a, mpyp, &mlen);
+        char pkg_name[128] = {0};
+        if (!mtext || !toml_extract_section_string_val(mtext, "project", "name", pkg_name, sizeof(pkg_name))) {
+            auto_sanitize_mod_id(path_basename_ptr(mdir), pkg_name, sizeof(pkg_name));
+        }
+        char mod_id[128];
+        auto_sanitize_mod_id(pkg_name, mod_id, sizeof(mod_id));
+        char build_rel[256];
+        snprintf(build_rel, sizeof(build_rel), "%s/pyproject.toml", mdir);
+        int midx = auto_ensure_module(a, acc, mod_id, mdir, "python", lock_rel, build_rel, LCI_CONF_KNOWN, pkg_name);
+        if (midx >= 0) {
+            add_auto_task_only(a, acc, mod_id, mdir, "python", "unit", "unit", pytest_cmd, NULL, 500u);
+            mod_indices[added++] = midx;
+        }
+    }
+
+    /* Wire inter-package dependencies declared in [project] dependencies */
+    for (size_t i = 0; i < added; i++) {
+        int midx = mod_indices[i];
+        const lci_module_t *m = &acc->mods[midx];
+        char mpyp[640];
+        join_path(mpyp, sizeof(mpyp), repo_root, m->build_files[0]);
+        size_t mlen = 0;
+        char *mtext = lci_read_file_arena(a, mpyp, &mlen);
+        if (!mtext) continue;
+        auto_str_list_t deps = {0};
+        toml_extract_section_string_array(mtext, "project", "dependencies", &deps);
+        for (size_t d = 0; d < deps.count; d++) {
+            char dep_pkg[128];
+            size_t k = 0;
+            const char *ds = deps.items[d];
+            while (ds[k] && (isalnum((unsigned char)ds[k]) || ds[k] == '-' || ds[k] == '_' || ds[k] == '.') && k + 1u < sizeof(dep_pkg)) {
+                dep_pkg[k] = ds[k];
+                k++;
+            }
+            dep_pkg[k] = '\0';
+            int target = auto_find_mod_by_pkg(acc, dep_pkg);
+            if (target >= 0) {
+                auto_add_module_dep(a, acc, midx, acc->mods[target].id);
+            }
+        }
+        auto_str_list_free(&deps);
+    }
+
+    auto_str_list_free(&mdirs);
+    auto_str_list_free(&raw_members);
+    auto_str_list_free(&raw_excl);
+    return added > 0;
 }
 
 static bool makefile_has_target(const char *path, const char *target) {
@@ -1228,7 +2268,27 @@ static bool makefile_has_target(const char *path, const char *target) {
     char line[512];
     bool found = false;
     while (fgets(line, (int)sizeof(line), fp)) {
-        if (strncmp(line, target, tlen) == 0 && line[tlen] == ':') {
+        if (line[0] == '\t' || line[0] == '#' || line[0] == '.') continue;
+        if (strncmp(line, target, tlen) == 0) {
+            const char *rest = line + tlen;
+            while (*rest == ' ' || *rest == '\t') rest++;
+            if (*rest == ':' && rest[1] != '=') {
+                found = true;
+                break;
+            }
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+static bool cmake_has_testing(const char *path) {
+    FILE *fp = lci_fopen_utf8(path, "rb");
+    if (!fp) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, (int)sizeof(line), fp)) {
+        if (strstr(line, "enable_testing") != NULL || strstr(line, "add_test") != NULL) {
             found = true;
             break;
         }
@@ -1271,7 +2331,17 @@ static bool dir_has_csproj(const char *dir_path, char *out_name, size_t cap) {
     return found;
 }
 
-static void inspect_dir_manifests(lci_arena_t *a, const char *repo_root, const char *rel_dir, const char *mod_id, auto_detect_acc_t *acc) {
+static void inspect_dir_manifests(
+    lci_arena_t *a,
+    const char *repo_root,
+    const char *rel_dir,
+    const char *mod_id,
+    auto_detect_acc_t *acc,
+    bool skip_cargo,
+    bool skip_js,
+    bool skip_go,
+    bool skip_py
+) {
     char abs_dir[600];
     join_path(abs_dir, sizeof(abs_dir), repo_root, rel_dir);
 
@@ -1285,34 +2355,38 @@ static void inspect_dir_manifests(lci_arena_t *a, const char *repo_root, const c
         else snprintf(dst, sizeof(dst), "%s/%s", rel_dir, fn); \
     } while (0)
 
-    join_path(p, sizeof(p), abs_dir, "Cargo.toml");
-    if (lci_file_exists(p)) {
-        if (lci_sha256_file_hex(p, hex, NULL)) {
-            lci_sha256_update(&acc->manifest_ctx, p, strlen(p));
-            lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+    if (!skip_cargo) {
+        join_path(p, sizeof(p), abs_dir, "Cargo.toml");
+        if (lci_file_exists(p)) {
+            if (lci_sha256_file_hex(p, hex, NULL)) {
+                lci_sha256_update(&acc->manifest_ctx, p, strlen(p));
+                lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+            }
+            REL_JOIN(build_rel, "Cargo.toml");
+            char lp[640];
+            join_path(lp, sizeof(lp), abs_dir, "Cargo.lock");
+            if (lci_file_exists(lp)) REL_JOIN(lock_rel, "Cargo.lock");
+            else lock_rel[0] = '\0';
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "rust", lock_rel, build_rel, "check", "build", "cargo check", "cargo_target", 1200u);
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "rust", lock_rel, build_rel, "unit", "unit", "cargo test", "cargo_target", 1500u);
         }
-        REL_JOIN(build_rel, "Cargo.toml");
-        char lp[640];
-        join_path(lp, sizeof(lp), abs_dir, "Cargo.lock");
-        if (lci_file_exists(lp)) REL_JOIN(lock_rel, "Cargo.lock");
-        else lock_rel[0] = '\0';
-        add_auto_module_and_task(a, acc, mod_id, rel_dir, "rust", lock_rel, build_rel, "check", "build", "cargo check", "cargo_target", 1200u);
-        add_auto_module_and_task(a, acc, mod_id, rel_dir, "rust", lock_rel, build_rel, "unit", "unit", "cargo test", "cargo_target", 1500u);
     }
 
-    join_path(p, sizeof(p), abs_dir, "go.mod");
-    if (lci_file_exists(p)) {
-        if (lci_sha256_file_hex(p, hex, NULL)) {
-            lci_sha256_update(&acc->manifest_ctx, p, strlen(p));
-            lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+    if (!skip_go) {
+        join_path(p, sizeof(p), abs_dir, "go.mod");
+        if (lci_file_exists(p)) {
+            if (lci_sha256_file_hex(p, hex, NULL)) {
+                lci_sha256_update(&acc->manifest_ctx, p, strlen(p));
+                lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+            }
+            REL_JOIN(build_rel, "go.mod");
+            char lp[640];
+            join_path(lp, sizeof(lp), abs_dir, "go.sum");
+            if (lci_file_exists(lp)) REL_JOIN(lock_rel, "go.sum");
+            else lock_rel[0] = '\0';
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "go", lock_rel, build_rel, "vet", "lint", "go vet ./...", NULL, 400u);
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "go", lock_rel, build_rel, "unit", "unit", "go test ./...", NULL, 600u);
         }
-        REL_JOIN(build_rel, "go.mod");
-        char lp[640];
-        join_path(lp, sizeof(lp), abs_dir, "go.sum");
-        if (lci_file_exists(lp)) REL_JOIN(lock_rel, "go.sum");
-        else lock_rel[0] = '\0';
-        add_auto_module_and_task(a, acc, mod_id, rel_dir, "go", lock_rel, build_rel, "vet", "lint", "go vet ./...", NULL, 400u);
-        add_auto_module_and_task(a, acc, mod_id, rel_dir, "go", lock_rel, build_rel, "unit", "unit", "go test ./...", NULL, 600u);
     }
 
     join_path(p, sizeof(p), abs_dir, "CMakeLists.txt");
@@ -1324,7 +2398,9 @@ static void inspect_dir_manifests(lci_arena_t *a, const char *repo_root, const c
         }
         REL_JOIN(build_rel, "CMakeLists.txt");
         add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "build", "build", "cmake --build build", NULL, 1000u);
-        add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "unit", "unit", "ctest --test-dir build --output-on-failure", NULL, 600u);
+        if (cmake_has_testing(p)) {
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "unit", "unit", "ctest --test-dir build --output-on-failure", NULL, 600u);
+        }
     }
 
     join_path(p, sizeof(p), abs_dir, "Makefile");
@@ -1334,9 +2410,24 @@ static void inspect_dir_manifests(lci_arena_t *a, const char *repo_root, const c
             lci_sha256_update(&acc->manifest_ctx, hex, 64u);
         }
         REL_JOIN(build_rel, "Makefile");
+        bool added_mk = false;
+        if (makefile_has_target(p, "all") || makefile_has_target(p, "build")) {
+            const char *bcmd = makefile_has_target(p, "build") ? "make build" : "make";
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "build", "build", bcmd, NULL, 500u);
+            added_mk = true;
+        }
         if (makefile_has_target(p, "test")) {
             add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "unit", "unit", "make test", NULL, 500u);
-        } else {
+            added_mk = true;
+        } else if (makefile_has_target(p, "check")) {
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "unit", "unit", "make check", NULL, 500u);
+            added_mk = true;
+        }
+        if (makefile_has_target(p, "lint")) {
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "lint", "lint", "make lint", NULL, 300u);
+            added_mk = true;
+        }
+        if (!added_mk) {
             add_auto_module_and_task(a, acc, mod_id, rel_dir, "c", NULL, build_rel, "build", "build", "make", NULL, 500u);
         }
     }
@@ -1351,36 +2442,87 @@ static void inspect_dir_manifests(lci_arena_t *a, const char *repo_root, const c
         add_auto_module_and_task(a, acc, mod_id, rel_dir, "zig", NULL, build_rel, "unit", "unit", "zig build test", NULL, 800u);
     }
 
-    join_path(p, sizeof(p), abs_dir, "pyproject.toml");
     char p2[640];
-    join_path(p2, sizeof(p2), abs_dir, "pytest.ini");
-    if (lci_file_exists(p) || lci_file_exists(p2)) {
-        const char *bf = lci_file_exists(p) ? "pyproject.toml" : "pytest.ini";
-        const char *bp = lci_file_exists(p) ? p : p2;
-        if (lci_sha256_file_hex(bp, hex, NULL)) {
-            lci_sha256_update(&acc->manifest_ctx, bp, strlen(bp));
-            lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+    if (!skip_py) {
+        join_path(p, sizeof(p), abs_dir, "pyproject.toml");
+        join_path(p2, sizeof(p2), abs_dir, "pytest.ini");
+        if (lci_file_exists(p) || lci_file_exists(p2)) {
+            const char *bf = lci_file_exists(p) ? "pyproject.toml" : "pytest.ini";
+            const char *bp = lci_file_exists(p) ? p : p2;
+            if (lci_sha256_file_hex(bp, hex, NULL)) {
+                lci_sha256_update(&acc->manifest_ctx, bp, strlen(bp));
+                lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+            }
+            REL_JOIN(build_rel, bf);
+            char lp[640];
+            join_path(lp, sizeof(lp), abs_dir, "uv.lock");
+            const char *py_cmd = "python -m pytest";
+            if (lci_file_exists(lp)) {
+                REL_JOIN(lock_rel, "uv.lock");
+                py_cmd = "uv run pytest";
+            } else {
+                join_path(lp, sizeof(lp), abs_dir, "requirements.lock");
+                if (lci_file_exists(lp)) REL_JOIN(lock_rel, "requirements.lock");
+                else lock_rel[0] = '\0';
+            }
+            add_auto_module_and_task(a, acc, mod_id, rel_dir, "python", lock_rel, build_rel, "unit", "unit", py_cmd, NULL, 500u);
         }
-        REL_JOIN(build_rel, bf);
-        char lp[640];
-        join_path(lp, sizeof(lp), abs_dir, "requirements.lock");
-        if (lci_file_exists(lp)) REL_JOIN(lock_rel, "requirements.lock");
-        else lock_rel[0] = '\0';
-        add_auto_module_and_task(a, acc, mod_id, rel_dir, "python", lock_rel, build_rel, "unit", "unit", "python -m pytest", NULL, 500u);
     }
 
-    join_path(p, sizeof(p), abs_dir, "package.json");
-    if (lci_file_exists(p)) {
-        if (lci_sha256_file_hex(p, hex, NULL)) {
-            lci_sha256_update(&acc->manifest_ctx, p, strlen(p));
-            lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+    if (!skip_js) {
+        join_path(p, sizeof(p), abs_dir, "package.json");
+        if (lci_file_exists(p)) {
+            if (lci_sha256_file_hex(p, hex, NULL)) {
+                lci_sha256_update(&acc->manifest_ctx, p, strlen(p));
+                lci_sha256_update(&acc->manifest_ctx, hex, 64u);
+            }
+            REL_JOIN(build_rel, "package.json");
+            const char *pm = "npm";
+            char lp[640];
+            join_path(lp, sizeof(lp), abs_dir, "pnpm-lock.yaml");
+            if (lci_file_exists(lp)) { REL_JOIN(lock_rel, "pnpm-lock.yaml"); pm = "pnpm"; }
+            else {
+                join_path(lp, sizeof(lp), abs_dir, "yarn.lock");
+                if (lci_file_exists(lp)) { REL_JOIN(lock_rel, "yarn.lock"); pm = "yarn"; }
+                else {
+                    join_path(lp, sizeof(lp), abs_dir, "package-lock.json");
+                    if (lci_file_exists(lp)) REL_JOIN(lock_rel, "package-lock.json");
+                    else lock_rel[0] = '\0';
+                }
+            }
+            char tsconfig[640];
+            join_path(tsconfig, sizeof(tsconfig), abs_dir, "tsconfig.json");
+            const char *js_lang = lci_file_exists(tsconfig) ? "typescript" : "javascript";
+            size_t pjlen = 0;
+            char *pjtext = lci_read_file_arena(a, p, &pjlen);
+            const char *pjerr = NULL;
+            lci_json_val_t *pjdoc = pjtext ? lci_json_parse(a, pjtext, pjlen, &pjerr) : NULL;
+            lci_json_val_t *scripts = (pjdoc && pjdoc->type == LCI_JSON_OBJECT) ? lci_json_obj_get(pjdoc, "scripts") : NULL;
+            bool any_js = false;
+            if (scripts && scripts->type == LCI_JSON_OBJECT) {
+                char cmd[128];
+                if (lci_json_obj_get(scripts, "build")) {
+                    snprintf(cmd, sizeof(cmd), "%s run build", pm);
+                    add_auto_module_and_task(a, acc, mod_id, rel_dir, js_lang, lock_rel, build_rel, "build", "build", cmd, NULL, 700u);
+                    any_js = true;
+                }
+                if (lci_json_obj_get(scripts, "typecheck")) {
+                    snprintf(cmd, sizeof(cmd), "%s run typecheck", pm);
+                    add_auto_module_and_task(a, acc, mod_id, rel_dir, js_lang, lock_rel, build_rel, "typecheck", "typecheck", cmd, NULL, 500u);
+                    any_js = true;
+                }
+                if (lci_json_obj_get(scripts, "test")) {
+                    snprintf(cmd, sizeof(cmd), "%s test", pm);
+                    add_auto_module_and_task(a, acc, mod_id, rel_dir, js_lang, lock_rel, build_rel, "unit", "unit", cmd, NULL, 500u);
+                    any_js = true;
+                }
+            }
+            if (!any_js) {
+                char cmd[128];
+                snprintf(cmd, sizeof(cmd), "%s test", pm);
+                add_auto_module_and_task(a, acc, mod_id, rel_dir, js_lang, lock_rel, build_rel, "unit", "unit", cmd, NULL, 500u);
+            }
         }
-        REL_JOIN(build_rel, "package.json");
-        char lp[640];
-        join_path(lp, sizeof(lp), abs_dir, "package-lock.json");
-        if (lci_file_exists(lp)) REL_JOIN(lock_rel, "package-lock.json");
-        else lock_rel[0] = '\0';
-        add_auto_module_and_task(a, acc, mod_id, rel_dir, "javascript", lock_rel, build_rel, "unit", "unit", "npm test", NULL, 500u);
     }
 
     char csproj_name[128];
@@ -1611,9 +2753,15 @@ bool lci_project_load_or_analyze(lci_arena_t *a, lci_project_t *proj, bool allow
     if (!acc) return false;
     lci_sha256_init(&acc->manifest_ctx);
 
-    inspect_dir_manifests(a, proj->repo_root, ".", "root", acc);
+    /* First run dedicated deterministic workspace parsers (Cargo, pnpm/npm/yarn, Go, uv/Python) */
+    bool ws_cargo = analyze_cargo_workspace(a, proj->repo_root, acc);
+    bool ws_js = analyze_js_workspace(a, proj->repo_root, acc);
+    bool ws_go = analyze_go_workspace(a, proj->repo_root, acc);
+    bool ws_py = analyze_python_workspace(a, proj->repo_root, acc);
 
-    /* Check immediate subdirectories for monorepo layouts */
+    inspect_dir_manifests(a, proj->repo_root, ".", "root", acc, ws_cargo, ws_js, ws_go, ws_py);
+
+    /* Check immediate subdirectories for remaining polyglot / non-workspace layouts */
 #ifdef _WIN32
     char pat[600];
     snprintf(pat, sizeof(pat), "%s/*", proj->repo_root);
@@ -1628,7 +2776,8 @@ bool lci_project_load_or_analyze(lci_arena_t *a, lci_project_t *proj, bool allow
                 char name[256];
                 if (WideCharToMultiByte(CP_UTF8, 0, ffd.cFileName, -1, name, (int)sizeof(name), NULL, NULL) <= 0) continue;
                 if (is_skip_dir_name(name)) continue;
-                inspect_dir_manifests(a, proj->repo_root, name, name, acc);
+                if (auto_find_mod_by_path(acc, name) >= 0) continue;
+                inspect_dir_manifests(a, proj->repo_root, name, name, acc, ws_cargo, ws_js, ws_go, ws_py);
             } while (FindNextFileW(hFind, &ffd));
             FindClose(hFind);
         }
@@ -1639,10 +2788,11 @@ bool lci_project_load_or_analyze(lci_arena_t *a, lci_project_t *proj, bool allow
         struct dirent *de;
         while ((de = readdir(dp)) != NULL) {
             if (is_skip_dir_name(de->d_name)) continue;
+            if (auto_find_mod_by_path(acc, de->d_name) >= 0) continue;
             char sub[600];
             join_path(sub, sizeof(sub), proj->repo_root, de->d_name);
             if (lci_dir_exists(sub)) {
-                inspect_dir_manifests(a, proj->repo_root, de->d_name, de->d_name, acc);
+                inspect_dir_manifests(a, proj->repo_root, de->d_name, de->d_name, acc, ws_cargo, ws_js, ws_go, ws_py);
             }
         }
         closedir(dp);

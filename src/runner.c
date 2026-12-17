@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 extern char **environ;
 #endif
@@ -314,6 +315,170 @@ static uint32_t lci_effective_timeout_ms(const lci_project_t *proj, const lci_pl
     return proj->budgets.default_timeout_ms;
 }
 
+/* =========================================================================
+ * Opt-In Dynamic File-Access Tracing (--trace-deps)
+ * ========================================================================= */
+
+static void lci_trace_prepare_pyhook(const lci_project_t *proj, char out_dir[640]) {
+    out_dir[0] = '\0';
+    if (!proj || !proj->state_local_dir[0]) return;
+    snprintf(out_dir, 640u, "%s/tmp/lci_pytrace", proj->state_local_dir);
+    if (!lci_mkdir_p(out_dir)) {
+        out_dir[0] = '\0';
+        return;
+    }
+    char sc_path[680];
+    snprintf(sc_path, sizeof(sc_path), "%s/sitecustomize.py", out_dir);
+    static const char py_hook_src[] =
+        "import os, sys\n"
+        "_out = os.environ.get('LCI_TRACE_OUT')\n"
+        "_root = os.environ.get('LCI_REPO_ROOT')\n"
+        "if _out and _root:\n"
+        "    _root_abs = os.path.abspath(_root)\n"
+        "    _root_n = os.path.normcase(_root_abs)\n"
+        "    _seen = set()\n"
+        "    try:\n"
+        "        _fd = os.open(_out, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)\n"
+        "    except OSError:\n"
+        "        _fd = -1\n"
+        "    if _fd >= 0:\n"
+        "        def _lci_hook(ev, args):\n"
+        "            if ev in ('open', 'os.listdir', 'os.scandir') and args:\n"
+        "                p = args[0]\n"
+        "                if isinstance(p, (str, bytes, os.PathLike)):\n"
+        "                    try:\n"
+        "                        ap = os.path.abspath(os.fsdecode(p))\n"
+        "                        ap_n = os.path.normcase(ap)\n"
+        "                        if ap_n.startswith(_root_n) and ap_n not in _seen:\n"
+        "                            _seen.add(ap_n)\n"
+        "                            rel = os.path.relpath(ap, _root_abs).replace('\\\\', '/')\n"
+        "                            if not rel.startswith('..') and not rel.startswith('.git/') and not rel.startswith('.lci/'):\n"
+        "                                os.write(_fd, (rel + '\\n').encode('utf-8', 'ignore'))\n"
+        "                    except Exception:\n"
+        "                        pass\n"
+        "        sys.addaudithook(_lci_hook)\n";
+    (void)lci_atomic_write_file(sc_path, py_hook_src, sizeof(py_hook_src) - 1u);
+}
+
+static void lci_trace_task_file_path(const lci_project_t *proj, size_t task_idx, char out_path[680]) {
+    snprintf(out_path, 680u, "%s/tmp/trace_t%zu.txt", proj->state_local_dir, task_idx);
+}
+
+static bool lci_runner_path_in_mod(const char *rel, const char *mod_path) {
+    if (!rel || !rel[0]) return false;
+    if (!mod_path || !mod_path[0] || strcmp(mod_path, ".") == 0) return true;
+    size_t ml = strlen(mod_path);
+    while (ml > 0 && (mod_path[ml - 1u] == '/' || mod_path[ml - 1u] == '\\')) ml--;
+    if (ml == 0) return true;
+    for (size_t i = 0; i < ml; i++) {
+        char a = rel[i] == '\\' ? '/' : rel[i];
+        char b = mod_path[i] == '\\' ? '/' : mod_path[i];
+        if (a != b) return false;
+    }
+    return rel[ml] == '\0' || rel[ml] == '/' || rel[ml] == '\\';
+}
+
+static int lci_runner_owner_module(const lci_project_t *proj, const char *rel) {
+    int best = -1;
+    size_t best_len = 0;
+    for (size_t m = 0; m < proj->module_count; m++) {
+        const char *mp = proj->modules[m].path ? proj->modules[m].path : ".";
+        if (!lci_runner_path_in_mod(rel, mp)) continue;
+        size_t score = (strcmp(mp, ".") == 0) ? 1u : (strlen(mp) + 2u);
+        if (score > best_len) {
+            best_len = score;
+            best = (int)m;
+        }
+    }
+    return best;
+}
+
+static void lci_trace_ingest_all(lci_arena_t *a, const lci_project_t *proj, lci_plan_t *plan) {
+    if (!a || !proj || !plan || !plan->trace_deps || !proj->state_local_dir[0]) return;
+
+    char obs_path[640];
+    snprintf(obs_path, sizeof(obs_path), "%s/index/observed_deps.tsv", proj->state_local_dir);
+
+    lci_buf_t merged;
+    lci_buf_init(&merged, 1024u);
+    size_t existing_len = 0;
+    char *existing = lci_read_file_arena(a, obs_path, &existing_len);
+    if (existing && existing_len > 0) {
+        lci_buf_append_bytes(&merged, existing, existing_len);
+        if (merged.len > 0 && merged.data[merged.len - 1u] != '\n') {
+            lci_buf_append_char(&merged, '\n');
+        }
+    }
+
+    bool any_new_edge = false;
+    for (size_t i = 0; i < plan->item_count; i++) {
+        lci_plan_item_t *item = &plan->items[i];
+        if (!item->selected) continue;
+        char tpath[680];
+        lci_trace_task_file_path(proj, i, tpath);
+        FILE *fp = lci_fopen_utf8(tpath, "rb");
+        if (!fp) continue;
+        int src_mod = proj->tasks[i].resolved_mod_idx;
+        if (src_mod < 0 && proj->tasks[i].module_id) {
+            src_mod = lci_project_find_module(proj, proj->tasks[i].module_id);
+        }
+
+        char line[1024];
+        size_t fcnt = 0;
+        while (fgets(line, (int)sizeof(line), fp)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            const char *rel = line;
+            if (strstr(line, "openat(") != NULL || strstr(line, "open(") != NULL) {
+                const char *q1 = strchr(line, '"');
+                const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+                if (!q1 || !q2) continue;
+                *(char *)q2 = '\0';
+                const char *ap = q1 + 1;
+                size_t rlen = strlen(proj->repo_root);
+                if (strncmp(ap, proj->repo_root, rlen) == 0 && ap[rlen] == '/') {
+                    rel = ap + rlen + 1u;
+                } else {
+                    continue;
+                }
+            }
+            if (!rel[0] || strncmp(rel, ".git/", 5u) == 0 || strncmp(rel, ".lci/", 5u) == 0) continue;
+            fcnt++;
+            if (src_mod >= 0 && (size_t)src_mod < proj->module_count) {
+                int owner = lci_runner_owner_module(proj, rel);
+                if (owner >= 0 && owner != src_mod) {
+                    const char *sm_id = proj->modules[src_mod].id;
+                    const char *dm_id = proj->modules[owner].id;
+                    if (sm_id && dm_id) {
+                        char edge_line[320];
+                        snprintf(edge_line, sizeof(edge_line), "%s\t%s\n", sm_id, dm_id);
+                        if (!merged.data || strstr(merged.data, edge_line) == NULL) {
+                            lci_buf_append_str(&merged, edge_line);
+                            any_new_edge = true;
+                        }
+                    }
+                }
+            }
+        }
+        fclose(fp);
+        item->observed_file_count = fcnt;
+#ifdef _WIN32
+        wchar_t wtpath[680];
+        if (MultiByteToWideChar(CP_UTF8, 0, tpath, -1, wtpath, 680) > 0) DeleteFileW(wtpath);
+#else
+        unlink(tpath);
+#endif
+    }
+
+    if (any_new_edge) {
+        char idx_dir[640];
+        snprintf(idx_dir, sizeof(idx_dir), "%s/index", proj->state_local_dir);
+        (void)lci_mkdir_p(idx_dir);
+        (void)lci_atomic_write_file(obs_path, merged.data, merged.len);
+    }
+    lci_buf_free(&merged);
+}
+
 typedef struct {
     bool active;
     size_t task_idx;
@@ -514,6 +679,95 @@ static const wchar_t *lci_resolve_cached_exe_win32(lci_exe_cache_t *ec, const ch
     return NULL;
 }
 
+static wchar_t *lci_build_win32_trace_env(const char *trace_out, const char *repo_root, const char *pytrace_dir) {
+    wchar_t *base = GetEnvironmentStringsW();
+    if (!base) return NULL;
+
+    /* Count existing chars and build updated UTF-16 double-NUL block */
+    size_t cap = 32768u;
+    size_t len = 0;
+    wchar_t *out = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (!out) {
+        FreeEnvironmentStringsW(base);
+        return NULL;
+    }
+
+    wchar_t *existing_pypath = NULL;
+    for (const wchar_t *p = base; *p != L'\0'; ) {
+        size_t slen = wcslen(p);
+        bool skip = false;
+        if (_wcsnicmp(p, L"LCI_TRACE_OUT=", 14) == 0 ||
+            _wcsnicmp(p, L"LCI_REPO_ROOT=", 14) == 0) {
+            skip = true;
+        } else if (_wcsnicmp(p, L"PYTHONPATH=", 11) == 0) {
+            skip = true;
+            existing_pypath = (wchar_t *)malloc((slen - 11u + 1u) * sizeof(wchar_t));
+            if (existing_pypath) wcscpy(existing_pypath, p + 11);
+        }
+        if (!skip) {
+            while (len + slen + 2u >= cap) {
+                cap *= 2u;
+                wchar_t *no = (wchar_t *)realloc(out, cap * sizeof(wchar_t));
+                if (!no) { free(existing_pypath); free(out); FreeEnvironmentStringsW(base); return NULL; }
+                out = no;
+            }
+            memcpy(out + len, p, (slen + 1u) * sizeof(wchar_t));
+            len += slen + 1u;
+        }
+        p += slen + 1u;
+    }
+    FreeEnvironmentStringsW(base);
+
+    char kv1[720], kv2[720];
+    snprintf(kv1, sizeof(kv1), "LCI_TRACE_OUT=%s", trace_out);
+    snprintf(kv2, sizeof(kv2), "LCI_REPO_ROOT=%s", repo_root);
+    const char *kvs[2] = { kv1, kv2 };
+    for (int i = 0; i < 2; i++) {
+        wchar_t *wkv = lci_utf8_to_wide_malloc(kvs[i]);
+        if (wkv) {
+            size_t slen = wcslen(wkv);
+            while (len + slen + 2u >= cap) {
+                cap *= 2u;
+                wchar_t *no = (wchar_t *)realloc(out, cap * sizeof(wchar_t));
+                if (!no) { free(wkv); free(existing_pypath); free(out); return NULL; }
+                out = no;
+            }
+            memcpy(out + len, wkv, (slen + 1u) * sizeof(wchar_t));
+            len += slen + 1u;
+            free(wkv);
+        }
+    }
+
+    if (pytrace_dir && pytrace_dir[0]) {
+        wchar_t *wdir = lci_utf8_to_wide_malloc(pytrace_dir);
+        if (wdir) {
+            size_t dlen = wcslen(wdir);
+            size_t elen = existing_pypath ? wcslen(existing_pypath) : 0u;
+            size_t need = 11u + dlen + (elen > 0 ? (1u + elen) : 0u) + 2u;
+            while (len + need >= cap) {
+                cap *= 2u;
+                wchar_t *no = (wchar_t *)realloc(out, cap * sizeof(wchar_t));
+                if (!no) { free(wdir); free(existing_pypath); free(out); return NULL; }
+                out = no;
+            }
+            memcpy(out + len, L"PYTHONPATH=", 11u * sizeof(wchar_t));
+            len += 11u;
+            memcpy(out + len, wdir, dlen * sizeof(wchar_t));
+            len += dlen;
+            if (elen > 0) {
+                out[len++] = L';';
+                memcpy(out + len, existing_pypath, elen * sizeof(wchar_t));
+                len += elen;
+            }
+            out[len++] = L'\0';
+            free(wdir);
+        }
+    }
+    free(existing_pypath);
+    out[len++] = L'\0';
+    return out;
+}
+
 static bool lci_spawn_task(
     const lci_project_t *proj,
     const lci_plan_t *plan,
@@ -522,7 +776,11 @@ static bool lci_spawn_task(
     lci_worker_slot_t *slot
 ) {
     const lci_task_def_t *def = &proj->tasks[task_idx];
-    const char *cmd = (def->command && def->command[0] != '\0') ? def->command : "exit 0";
+    const lci_plan_item_t *item = &plan->items[task_idx];
+    const char *raw_cmd = (item->effective_command && item->effective_command[0] != '\0')
+        ? item->effective_command
+        : def->command;
+    const char *cmd = (raw_cmd && raw_cmd[0] != '\0') ? raw_cmd : "exit 0";
 
     char exe_tok[256] = {0};
     bool try_direct = lci_can_spawn_direct_win32(cmd, exe_tok, sizeof(exe_tok));
@@ -547,8 +805,20 @@ static bool lci_spawn_task(
         wworkdir = wworkdir_owned;
     }
 
+    wchar_t *wenv = NULL;
+    DWORD create_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    if (plan->trace_deps && proj->state_local_dir[0]) {
+        char trace_out[680];
+        char pytrace_dir[640];
+        lci_trace_task_file_path(proj, task_idx, trace_out);
+        snprintf(pytrace_dir, sizeof(pytrace_dir), "%s/tmp/lci_pytrace", proj->state_local_dir);
+        wenv = lci_build_win32_trace_env(trace_out, proj->repo_root, pytrace_dir);
+        if (wenv) create_flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
     wchar_t *wdirect = try_direct ? lci_utf8_to_wide_malloc(cmd) : NULL;
     if (!wworkdir || (try_direct && !wdirect)) {
+        free(wenv);
         free(wdirect);
         free(wworkdir_owned);
         return false;
@@ -563,6 +833,7 @@ static bool lci_spawn_task(
     HANDLE hRead = NULL;
     HANDLE hWrite = NULL;
     if (!CreatePipe(&hRead, &hWrite, &sa, 65536)) {
+        free(wenv);
         free(wdirect);
         free(wworkdir_owned);
         return false;
@@ -598,8 +869,8 @@ static bool lci_spawn_task(
             NULL,
             NULL,
             TRUE,
-            CREATE_NO_WINDOW | CREATE_SUSPENDED,
-            NULL,
+            create_flags,
+            wenv,
             wworkdir,
             &si,
             &pi
@@ -623,8 +894,8 @@ static bool lci_spawn_task(
                 NULL,
                 NULL,
                 TRUE,
-                CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                NULL,
+                create_flags,
+                wenv,
                 wworkdir,
                 &si,
                 &pi
@@ -633,6 +904,7 @@ static bool lci_spawn_task(
         }
     }
 
+    free(wenv);
     free(wdirect);
     free(wworkdir_owned);
     CloseHandle(hWrite);
@@ -714,10 +986,21 @@ static bool lci_spawn_task(
 ) {
     (void)exe_cache;
     const lci_task_def_t *def = &proj->tasks[task_idx];
-    const char *cmd = (def->command && def->command[0] != '\0') ? def->command : "exit 0";
+    const lci_plan_item_t *item = &plan->items[task_idx];
+    const char *raw_cmd = (item->effective_command && item->effective_command[0] != '\0')
+        ? item->effective_command
+        : def->command;
+    const char *cmd = (raw_cmd && raw_cmd[0] != '\0') ? raw_cmd : "exit 0";
 
     char workdir[768];
     lci_resolve_workdir(proj, def, workdir, sizeof(workdir));
+
+    char trace_out[680] = {0};
+    char pytrace_dir[640] = {0};
+    if (plan->trace_deps && proj->state_local_dir[0]) {
+        lci_trace_task_file_path(proj, task_idx, trace_out);
+        snprintf(pytrace_dir, sizeof(pytrace_dir), "%s/tmp/lci_pytrace", proj->state_local_dir);
+    }
 
     int pipefd[2];
     if (pipe(pipefd) != 0) return false;
@@ -737,9 +1020,28 @@ static bool lci_spawn_task(
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
+        if (trace_out[0]) {
+            setenv("LCI_TRACE_OUT", trace_out, 1);
+            setenv("LCI_REPO_ROOT", proj->repo_root, 1);
+            const char *old_pp = getenv("PYTHONPATH");
+            if (old_pp && old_pp[0]) {
+                char new_pp[2048];
+                snprintf(new_pp, sizeof(new_pp), "%s:%s", pytrace_dir, old_pp);
+                setenv("PYTHONPATH", new_pp, 1);
+            } else {
+                setenv("PYTHONPATH", pytrace_dir, 1);
+            }
+        }
         if (chdir(workdir) != 0) {
             _exit(126);
         }
+#ifdef __linux__
+        if (trace_out[0] && strstr(cmd, "python") == NULL && strstr(cmd, "pytest") == NULL &&
+            access("/usr/bin/strace", X_OK) == 0) {
+            execl("/usr/bin/strace", "strace", "-f", "-q", "-e", "trace=openat,open", "-o", trace_out,
+                  "--", "/bin/sh", "-c", cmd, (char *)NULL);
+        }
+#endif
         execle("/bin/sh", "sh", "-c", cmd, (char *)NULL, environ);
         _exit(127);
     }
@@ -1273,6 +1575,11 @@ lci_exit_code_t lci_runner_execute(
     const bool had_pending_work = (pending_count > 0);
     char pre_sha[65];
     memset(pre_sha, 0, sizeof(pre_sha));
+    if (had_pending_work && plan->trace_deps) {
+        char pytrace_dir[640];
+        lci_trace_prepare_pyhook(proj, pytrace_dir);
+    }
+
     if (had_pending_work) {
         /* Pre-Run TOCTOU Snapshot (reuses freshly hashed module trees from lci_build_plan + parallelizes any remaining active modules) */
         lci_compute_active_input_snapshot_ex(a, host, proj, delta, plan->active_modules, false, pre_sha);
@@ -1345,7 +1652,10 @@ lci_exit_code_t lci_runner_execute(
         /* 2. Pre-warm executable SearchPathW cache once on main thread before fanning out worker threads */
         for (size_t i = 0; i < n; i++) {
             if (states[i] != LCI_RUN_PENDING) continue;
-            const char *cmd = (proj->tasks[i].command && proj->tasks[i].command[0]) ? proj->tasks[i].command : "exit 0";
+            const char *rcmd = (plan->items[i].effective_command && plan->items[i].effective_command[0])
+                ? plan->items[i].effective_command
+                : proj->tasks[i].command;
+            const char *cmd = (rcmd && rcmd[0]) ? rcmd : "exit 0";
             char exe_tok[256] = {0};
             if (lci_can_spawn_direct_win32(cmd, exe_tok, sizeof(exe_tok))) {
                 bool dummy_shell = false;
@@ -1717,6 +2027,11 @@ lci_exit_code_t lci_runner_execute(
                                   plan->dag_plan_ms + plan->execution_wall_ms + plan->journal_commit_ms;
             return LCI_EXIT_STALE_OR_TOCTOU_DRIFT;
         }
+    }
+
+    /* Ingest opt-in dynamic file-access traces (.lci/index/observed_deps.tsv) before committing */
+    if (had_pending_work && plan->trace_deps) {
+        lci_trace_ingest_all(a, proj, plan);
     }
 
     /* Persist VRC cache entries in parallel across worker threads & enforce budget once */

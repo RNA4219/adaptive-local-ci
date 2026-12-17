@@ -11,9 +11,12 @@
 - Lock-free/atomic per-run `Journal` segments with lazy on-read compaction, DeFlaker/Wilson flaky candidate tracking, and 12-component Verifying-Trace `Cache` shared safely across `git worktree`s.
 - Complete 16-command CLI (`init`, `inspect`, `doctor`, `plan`, `run --fast|--adaptive|--full|--audit`, `explain`, `graph`, `history`, `cache stats|verify|gc`, `benchmark`) with machine JSON output (`lci.report.v1`) and standalone reproducible benchmarks.
 
-## Milestone v1.1 — Fine-Grained Dynamic Syscall Tracing (Optional Opt-In)
-- **Linux `seccomp-unotify` / eBPF & Windows ETW File-Read Tracing**: Optional zero-daemon per-task file-access observer upgrading `estimated` test dependencies to verified dynamic file-level dependencies (Ekstazi-grade dynamic RTS without JVM instrumentation).
-- **Sub-Package Test Case Granularity**: Direct test-case filter generation (`pytest -k`, `go test -run`, `cargo test -- <filter>`) mapping symbol-level AST diffs to individual test functions within large monolithic packages.
+## Milestone v1.1 (Current Release — Completed & Verified)
+- **3-OS Native CI & Release Automation**: Automated Linux (`x86_64`), macOS (`arm64` / `x86_64`), and Windows (`x86_64`) `-Werror` build, full `pytest` verification, self-dogfooding, and `SHA256SUMS.txt` binary release pipelines.
+- **Deep Deterministic Monorepo Auto-Analysis (`lci init`)**: Native zero-dependency parsers for Cargo virtual/mixed workspaces (glob `members`, `exclude`, inter-crate `path`/workspace deps), `pnpm-workspace.yaml` / `package.json` workspaces (`workspace:*` cross-package deps & selective `scripts`), `go.work` multi-module graphs, `pyproject.toml` `[tool.uv.workspace]` + `uv.lock`, and accurate `Makefile` / `CMakeLists.txt` target detection.
+- **Sub-Package Test-Case Narrowing (`--sub-package`)**: Opt-in sound narrowing for pure test-file edits (`pytest`, `go test -run`, `cargo test --test` / `-- <fn>`, `vitest`/`jest`) with conservative full-module fallback on shared fixtures or production source edits and strict cache isolation (partial receipts never populate full-module VRC keys).
+- **Zero-Daemon Dynamic File-Access Observation (`--trace-deps`)**: Opt-in per-task runtime file-access capture (Python `sys.addaudithook` across Windows/macOS/Linux + Linux `strace` fallback for native binaries) persisting dynamically discovered cross-module dependencies to `.lci/index/observed_deps.tsv` for subsequent impact closure and cache invalidation.
+- **Unicode & Space-Safe Path Hardening + One-Shot `--trust`**: Verified execution across repositories and module paths containing spaces and non-ASCII UTF-8 characters, plus explicit `lci run --trust` for dogfooding untrusted-by-default `lci.json` configs.
 
 ## Milestone v1.2 — Speculative Local Merge-Tree Verification for Multi-Agent Swarms
 - **`lci verify-stack` / `lci verify-merge-tree`**: Non-destructively synthesize in-memory/temp-index `git merge-tree --write-tree` combinations across $K$ concurrent AI agent worktrees and run incremental `lci` verification on the combined virtual tree *before* any agent rebases or merges into `main`.

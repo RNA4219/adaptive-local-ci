@@ -4,6 +4,9 @@
 #include <psapi.h>
 #include <process.h>
 #else
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
 #include <errno.h>
@@ -12,6 +15,9 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -1406,12 +1412,21 @@ void lci_query_host_info(const char *disk_probe_path, lci_host_info_t *out) {
         out->total_ram_mb = mem_total_kb / 1024ULL;
         out->avail_ram_mb = (mem_avail_kb > 0 ? mem_avail_kb : mem_free_kb) / 1024ULL;
     } else {
+#ifdef __APPLE__
+        uint64_t mem_bytes = 0;
+        size_t mlen = sizeof(mem_bytes);
+        if (sysctlbyname("hw.memsize", &mem_bytes, &mlen, NULL, 0) == 0 && mem_bytes > 0) {
+            out->total_ram_mb = mem_bytes / (1024ULL * 1024ULL);
+            out->avail_ram_mb = out->total_ram_mb / 2ULL;
+        }
+#elif defined(_SC_PHYS_PAGES)
         long pages = sysconf(_SC_PHYS_PAGES);
         long psz = sysconf(_SC_PAGESIZE);
         if (pages > 0 && psz > 0) {
             out->total_ram_mb = ((uint64_t)pages * (uint64_t)psz) / (1024ULL * 1024ULL);
             out->avail_ram_mb = out->total_ram_mb / 2ULL;
         }
+#endif
     }
 
     struct statvfs sv;

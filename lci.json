@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "project_name": "adaptive-local-ci",
+  "trusted": false,
+  "budgets": {
+    "max_parallel_jobs": 0,
+    "max_ram_mb": 4096,
+    "min_free_disk_mb": 256,
+    "max_cache_mb": 64,
+    "max_journal_mb": 16,
+    "default_timeout_ms": 180000
+  },
+  "global_invalidate_paths": [
+    "lci.json",
+    "Makefile",
+    "include/lci.h",
+    "scripts/build.py"
+  ],
+  "modules": [
+    {
+      "id": "engine",
+      "path": "src",
+      "language": "c",
+      "deps": [],
+      "dep_confidence": "known",
+      "build_files": ["Makefile", "include/lci.h", "scripts/build.py"]
+    },
+    {
+      "id": "tests",
+      "path": "tests",
+      "language": "python",
+      "deps": ["engine"],
+      "dep_confidence": "known",
+      "build_files": ["schemas/lci_report.schema.json", "schemas/lci_config.schema.json"]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "engine:build",
+      "module": "engine",
+      "category": "build",
+      "command": "make",
+      "workdir": ".",
+      "deps": [],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "hermetic_deterministic",
+      "exclusive_resource": "lci_bin",
+      "est_ms": 6000,
+      "est_ram_mb": 256
+    },
+    {
+      "id": "tests:suite",
+      "module": "tests",
+      "category": "unit",
+      "command": "make test",
+      "workdir": ".",
+      "deps": ["engine:build"],
+      "mandatory": true,
+      "tier": 1,
+      "cache_policy": "non_deterministic_or_external",
+      "exclusive_resource": "lci_bin",
+      "est_ms": 15000,
+      "est_ram_mb": 256
+    }
+  ]
+}

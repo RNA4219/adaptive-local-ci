@@ -60,10 +60,273 @@ static bool lci_is_test_change(const lci_file_change_t *ch) {
             strstr(ch->path, "/test/") != NULL ||
             strstr(ch->path, "test_") != NULL ||
             strstr(ch->path, "_test.") != NULL ||
-            strstr(ch->path, ".test.") != NULL) {
+            strstr(ch->path, ".test.") != NULL ||
+            strstr(ch->path, ".spec.") != NULL) {
             return true;
         }
     }
+    return false;
+}
+
+static bool lci_is_shared_test_fixture(const char *path) {
+    if (!path) return false;
+    const char *base = strrchr(path, '/');
+    const char *b2 = strrchr(path, '\\');
+    if (b2 && (!base || b2 > base)) base = b2;
+    base = base ? (base + 1) : path;
+    return lci_strieq_ascii(base, "conftest.py") ||
+           lci_strieq_ascii(base, "__init__.py") ||
+           lci_strieq_ascii(base, "setup.py") ||
+           strstr(base, "fixture") != NULL ||
+           strstr(base, "helper") != NULL ||
+           strstr(base, "common") != NULL ||
+           strstr(base, "testutil") != NULL ||
+           strstr(base, "test_main") != NULL;
+}
+
+static bool lci_cmd_has_shell_chain(const char *cmd) {
+    if (!cmd) return true;
+    return strstr(cmd, "&&") != NULL || strstr(cmd, "||") != NULL ||
+           strchr(cmd, ';') != NULL || strchr(cmd, '|') != NULL;
+}
+
+static const char *lci_rel_to_workdir(lci_arena_t *a, const char *repo_rel, const char *workdir) {
+    if (!repo_rel) return "";
+    if (!workdir || !workdir[0] || strcmp(workdir, ".") == 0) return repo_rel;
+    size_t wlen = strlen(workdir);
+    while (wlen > 0 && (workdir[wlen - 1u] == '/' || workdir[wlen - 1u] == '\\')) wlen--;
+    if (wlen > 0 && strncmp(repo_rel, workdir, wlen) == 0 &&
+        (repo_rel[wlen] == '/' || repo_rel[wlen] == '\\')) {
+        return lci_arena_strdup(a, repo_rel + wlen + 1u);
+    }
+    return repo_rel;
+}
+
+static size_t lci_scan_go_test_funcs(const char *abs_path, char out_names[][96], size_t max_names) {
+    FILE *fp = lci_fopen_utf8(abs_path, "rb");
+    if (!fp) return 0;
+    char line[512];
+    size_t cnt = 0;
+    while (cnt < max_names && fgets(line, (int)sizeof(line), fp)) {
+        if (strncmp(line, "func Test", 9u) == 0) {
+            const char *s = line + 5;
+            size_t len = 0;
+            while (s[len] && (isalnum((unsigned char)s[len]) || s[len] == '_') && len + 1u < 96u) len++;
+            if (len > 4u && s[len] == '(') {
+                memcpy(out_names[cnt], s, len);
+                out_names[cnt][len] = '\0';
+                cnt++;
+            }
+        }
+    }
+    fclose(fp);
+    return cnt;
+}
+
+static size_t lci_scan_rust_test_funcs(const char *abs_path, char out_names[][96], size_t max_names) {
+    FILE *fp = lci_fopen_utf8(abs_path, "rb");
+    if (!fp) return 0;
+    char line[512];
+    size_t cnt = 0;
+    bool saw_test_attr = false;
+    while (cnt < max_names && fgets(line, (int)sizeof(line), fp)) {
+        const char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (strstr(s, "#[test]") != NULL || strstr(s, "::test]") != NULL) {
+            saw_test_attr = true;
+            continue;
+        }
+        if (saw_test_attr) {
+            const char *fnp = strstr(s, "fn ");
+            if (fnp) {
+                fnp += 3;
+                while (*fnp == ' ' || *fnp == '\t') fnp++;
+                size_t len = 0;
+                while (fnp[len] && (isalnum((unsigned char)fnp[len]) || fnp[len] == '_') && len + 1u < 96u) len++;
+                if (len > 0) {
+                    memcpy(out_names[cnt], fnp, len);
+                    out_names[cnt][len] = '\0';
+                    cnt++;
+                }
+                saw_test_attr = false;
+            } else if (s[0] != '#' && s[0] != '\r' && s[0] != '\n' && s[0] != '\0') {
+                saw_test_attr = false;
+            }
+        }
+    }
+    fclose(fp);
+    return cnt;
+}
+
+static bool lci_try_narrow_subpackage_task(
+    lci_arena_t *a,
+    const lci_project_t *proj,
+    const lci_delta_t *delta,
+    int mod_idx,
+    const bool *direct_mod,
+    lci_plan_item_t *item
+) {
+    if (!a || !proj || !delta || !item || !item->def || mod_idx < 0 || (size_t)mod_idx >= proj->module_count) return false;
+    const lci_task_def_t *def = item->def;
+    if (!def->command || !def->command[0] || lci_cmd_has_shell_chain(def->command)) return false;
+    if (!def->category || (strcmp(def->category, "unit") != 0 && strcmp(def->category, "integration") != 0)) return false;
+    if (delta->global_invalidation || delta->env_or_toolchain_changed || delta->change_count == 0) return false;
+
+    const lci_module_t *mod = &proj->modules[mod_idx];
+    for (size_t d = 0; d < mod->dep_count; d++) {
+        int um = lci_project_find_module(proj, mod->deps[d]);
+        if (um >= 0 && direct_mod && direct_mod[um]) return false;
+    }
+    for (size_t d = 0; d < mod->inferred_dep_count; d++) {
+        int um = lci_project_find_module(proj, mod->inferred_deps[d]);
+        if (um >= 0 && direct_mod && direct_mod[um]) return false;
+    }
+
+    const char *test_paths[8];
+    size_t test_cnt = 0;
+    for (size_t c = 0; c < delta->change_count; c++) {
+        const lci_file_change_t *ch = &delta->changes[c];
+        if (!ch->path || !lci_path_matches_prefix(ch->path, mod->path)) continue;
+        if (!lci_is_test_change(ch) || lci_is_shared_test_fixture(ch->path)) return false;
+        if (ch->op_kind && strcmp(ch->op_kind, "deleted") == 0) return false;
+        if (test_cnt >= 8u) return false;
+        test_paths[test_cnt++] = ch->path;
+    }
+    if (test_cnt == 0) return false;
+
+    const char *cmd = def->command;
+    const char *wd = (def->workdir && def->workdir[0]) ? def->workdir : ".";
+
+    if (strstr(cmd, "pytest") != NULL && strstr(cmd, " -k ") == NULL) {
+        lci_buf_t ncmd, filt;
+        lci_buf_init(&ncmd, 256u);
+        lci_buf_init(&filt, 128u);
+        lci_buf_append_str(&ncmd, cmd);
+        size_t added = 0;
+        for (size_t i = 0; i < test_cnt; i++) {
+            const char *dot = strrchr(test_paths[i], '.');
+            if (!dot || !lci_strieq_ascii(dot, ".py")) {
+                lci_buf_free(&ncmd);
+                lci_buf_free(&filt);
+                return false;
+            }
+            const char *rel = lci_rel_to_workdir(a, test_paths[i], wd);
+            lci_buf_append_str(&ncmd, " \"");
+            lci_buf_append_str(&ncmd, rel);
+            lci_buf_append_char(&ncmd, '"');
+            if (added > 0) lci_buf_append_char(&filt, ',');
+            lci_buf_append_str(&filt, rel);
+            added++;
+        }
+        if (added > 0) {
+            item->effective_command = lci_arena_strdup(a, ncmd.data);
+            item->sub_package_filter = lci_arena_strdup(a, filt.data);
+            lci_buf_free(&ncmd);
+            lci_buf_free(&filt);
+            return true;
+        }
+        lci_buf_free(&ncmd);
+        lci_buf_free(&filt);
+        return false;
+    }
+
+    const char *go_hit = strstr(cmd, "go test");
+    bool is_go_test = (go_hit != NULL) &&
+                      (go_hit == cmd || go_hit[-1] == ' ' || go_hit[-1] == '\t' || go_hit[-1] == '/' || go_hit[-1] == '\\' || go_hit[-1] == '"');
+    if (is_go_test && strstr(cmd, "-run") == NULL) {
+        char funcs[16][96];
+        size_t fcnt = 0;
+        for (size_t i = 0; i < test_cnt; i++) {
+            size_t plen = strlen(test_paths[i]);
+            if (plen < 8u || strcmp(test_paths[i] + plen - 8u, "_test.go") != 0) return false;
+            char abs_f[1024];
+            snprintf(abs_f, sizeof(abs_f), "%s/%s", proj->repo_root, test_paths[i]);
+            size_t got = lci_scan_go_test_funcs(abs_f, funcs + fcnt, 16u - fcnt);
+            if (got == 0) return false;
+            fcnt += got;
+            if (fcnt >= 16u) break;
+        }
+        if (fcnt > 0) {
+            lci_buf_t ncmd, filt;
+            lci_buf_init(&ncmd, 256u);
+            lci_buf_init(&filt, 128u);
+            lci_buf_append_str(&ncmd, cmd);
+            lci_buf_append_str(&ncmd, " -run \"^(");
+            for (size_t i = 0; i < fcnt; i++) {
+                if (i > 0) { lci_buf_append_char(&ncmd, '|'); lci_buf_append_char(&filt, '|'); }
+                lci_buf_append_str(&ncmd, funcs[i]);
+                lci_buf_append_str(&filt, funcs[i]);
+            }
+            lci_buf_append_str(&ncmd, ")$\"");
+            item->effective_command = lci_arena_strdup(a, ncmd.data);
+            item->sub_package_filter = lci_arena_strdup(a, filt.data);
+            lci_buf_free(&ncmd);
+            lci_buf_free(&filt);
+            return true;
+        }
+        return false;
+    }
+
+    if (strstr(cmd, "cargo test") != NULL && strstr(cmd, " -- ") == NULL && strstr(cmd, "--test") == NULL && test_cnt == 1u) {
+        const char *tp = test_paths[0];
+        size_t plen = strlen(tp);
+        if (plen >= 4u && strcmp(tp + plen - 3u, ".rs") == 0) {
+            const char *tdir = strstr(tp, "/tests/");
+            if (tdir) {
+                const char *base = tdir + 7;
+                if (strchr(base, '/') == NULL) {
+                    char stem[128];
+                    size_t sl = strlen(base) - 3u;
+                    if (sl > 0 && sl < sizeof(stem)) {
+                        memcpy(stem, base, sl);
+                        stem[sl] = '\0';
+                        lci_buf_t ncmd;
+                        lci_buf_init(&ncmd, 256u);
+                        lci_buf_append_fmt(&ncmd, "%s --test %s", cmd, stem);
+                        item->effective_command = lci_arena_strdup(a, ncmd.data);
+                        item->sub_package_filter = lci_arena_strdup(a, stem);
+                        lci_buf_free(&ncmd);
+                        return true;
+                    }
+                }
+            }
+            char abs_f[1024];
+            snprintf(abs_f, sizeof(abs_f), "%s/%s", proj->repo_root, tp);
+            char rfuncs[8][96];
+            size_t rcnt = lci_scan_rust_test_funcs(abs_f, rfuncs, 8u);
+            if (rcnt == 1u) {
+                lci_buf_t ncmd;
+                lci_buf_init(&ncmd, 256u);
+                lci_buf_append_fmt(&ncmd, "%s -- %s", cmd, rfuncs[0]);
+                item->effective_command = lci_arena_strdup(a, ncmd.data);
+                item->sub_package_filter = lci_arena_strdup(a, rfuncs[0]);
+                lci_buf_free(&ncmd);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (strstr(cmd, "vitest") != NULL || strstr(cmd, "jest") != NULL) {
+        lci_buf_t ncmd, filt;
+        lci_buf_init(&ncmd, 256u);
+        lci_buf_init(&filt, 128u);
+        lci_buf_append_str(&ncmd, cmd);
+        for (size_t i = 0; i < test_cnt; i++) {
+            const char *rel = lci_rel_to_workdir(a, test_paths[i], wd);
+            lci_buf_append_str(&ncmd, " \"");
+            lci_buf_append_str(&ncmd, rel);
+            lci_buf_append_char(&ncmd, '"');
+            if (i > 0) lci_buf_append_char(&filt, ',');
+            lci_buf_append_str(&filt, rel);
+        }
+        item->effective_command = lci_arena_strdup(a, ncmd.data);
+        item->sub_package_filter = lci_arena_strdup(a, filt.data);
+        lci_buf_free(&ncmd);
+        lci_buf_free(&filt);
+        return true;
+    }
+
     return false;
 }
 
@@ -793,6 +1056,13 @@ bool lci_build_plan(
                                 expanded = true;
                             }
                         }
+                        for (size_t d = 0; d < mod->inferred_dep_count; d++) {
+                            int dm = lci_project_find_module(proj, mod->inferred_deps[d]);
+                            if (dm >= 0 && (size_t)dm < mod_cnt && !need_mod_hash[(size_t)dm]) {
+                                need_mod_hash[(size_t)dm] = true;
+                                expanded = true;
+                            }
+                        }
                     }
                 }
                 lci_project_compute_module_hashes_parallel(host, proj, need_mod_hash);
@@ -874,10 +1144,19 @@ bool lci_build_plan(
                 continue;
             }
 
+            /* Opt-In Sub-Package Test-Case Narrowing (sound pure-test-file edits only; never caches partial receipts) */
+            if (plan->sub_package_tests &&
+                mode != LCI_MODE_FULL && mode != LCI_MODE_AUDIT &&
+                item->status != LCI_STATUS_BLOCKED &&
+                lci_try_narrow_subpackage_task(a, proj, delta, m, direct_mod, item)) {
+                item->non_guaranteed_scope = "Sub-package narrowing ran only changed test targets; unchanged tests in the same module were deferred";
+            }
+
             /* Queue VRC Cache Check candidate only when full input identity is bounded and last run did not fail */
             bool unknown_unbounded_delta = (delta->change_count > 0) &&
                 (any_unowned_test_change || any_unowned_code_or_cfg_change || is_unknown_task);
             if (!plan->skip_key_hash &&
+                !item->sub_package_filter &&
                 vrc_cands != NULL &&
                 item->status != LCI_STATUS_BLOCKED &&
                 !unknown_unbounded_delta &&
@@ -981,6 +1260,13 @@ bool lci_build_plan(
                 const lci_module_t *mod = &proj->modules[m];
                 for (size_t d = 0; d < mod->dep_count; d++) {
                     int dm = lci_project_find_module(proj, mod->deps[d]);
+                    if (dm >= 0 && (size_t)dm < mod_cnt && !plan->active_modules[(size_t)dm]) {
+                        plan->active_modules[(size_t)dm] = true;
+                        exp_act = true;
+                    }
+                }
+                for (size_t d = 0; d < mod->inferred_dep_count; d++) {
+                    int dm = lci_project_find_module(proj, mod->inferred_deps[d]);
                     if (dm >= 0 && (size_t)dm < mod_cnt && !plan->active_modules[(size_t)dm]) {
                         plan->active_modules[(size_t)dm] = true;
                         exp_act = true;

@@ -22,16 +22,16 @@ Benchmarks on Windows x64 ([BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md)) confirm
 
 | Metric | Target Budget | Measured (Windows x64) |
 |---|---:|---:|
-| Distribution Binary Size | `<= 10.0 MB` | **301.0 KB** (`0.294 MB`) |
-| CLI Startup Time (P50) | `<= 20.0 ms` | **10.15 ms** |
-| No-Change Plan Generation (`small` / `medium`) | `<= 50.0 ms` | **15.15 ms / 20.38 ms** |
-| 10,000-File Plan Generation (`clean` / 1-file dirty) | `<= 500.0 ms` | **50.34 ms / 53.40 ms** |
-| Selector Peak RAM (10,000 files) | `<= 50.0 MB` | **8.504 MB** |
-| Runner Supervisor Peak RAM (`--jobs 4`) | `<= 10.0 MB` | **8.508 MB** |
+| Distribution Binary Size | `<= 10.0 MB` | **334.5 KB** (`0.327 MB`) |
+| CLI Startup Time (P50) | `<= 20.0 ms` | **11.44 ms** |
+| No-Change Plan Generation (`small` / `medium`) | `<= 50.0 ms` | **13.35 ms / 17.55 ms** |
+| 10,000-File Plan Generation (`clean` / 1-file dirty) | `<= 500.0 ms` | **46.56 ms / 52.43 ms** |
+| Selector Peak RAM (10,000 files) | `<= 50.0 MB` | **8.371 MB** |
+| Runner Supervisor Peak RAM (`--jobs 4`) | `<= 10.0 MB` | **8.254 MB** |
 | Total `.lci/` Storage After 10,000 Runs | Within quota | **197,383 bytes** (~`192.8 KiB`) |
 
-In a 1-file edit benchmark on a 600-file, 60-module monorepo, a full suite run (60 tasks) took `1,248.55 ms` warm.
-By contrast, Adaptive mode selected the 8 transitively affected tasks and completed in `295.88 ms` cold and `31.75 ms` warm (8/8 cache hits, ~`39.3x` faster).
+In a 1-file edit benchmark on a 600-file, 60-module monorepo, a full suite run (60 tasks) took `1,497.29 ms` warm.
+By contrast, Adaptive mode selected the 8 transitively affected tasks and completed in `324.47 ms` cold and `26.92 ms` warm (8/8 cache hits, ~`55.6x` faster).
 On the same 1-file edit, a static path filter selected only 1 task and missed 7 transitively dependent tasks.
 
 ### Installation
@@ -71,7 +71,10 @@ lci plan --adaptive
 lci plan --adaptive --json
 
 # 5. Run only the affected verifications in default Adaptive mode
+#    Optional: add --sub-package (narrow pure test-file edits) or --trace-deps (capture runtime file reads)
 lci run --adaptive
+lci run --adaptive --sub-package
+lci run --adaptive --trace-deps
 
 # 6. Inspect selection rationale, export DAG, query history, and manage cache/GC
 lci explain
@@ -156,16 +159,16 @@ Windows x64環境でのベンチマーク（[BENCHMARK_RESULTS.md](BENCHMARK_RES
 
 | 指標 | 設計上限 | 実測値（Windows x64） |
 |---|---:|---:|
-| 配布バイナリ容量 | 10.0 MB 以下 | **301.0 KB**（0.294 MB） |
-| CLI 起動時間（P50） | 20.0 ms 以下 | **10.15 ms** |
-| 変更なし計画生成（small / medium） | 50.0 ms 以下 | **15.15 ms / 20.38 ms** |
-| 10,000 ファイル計画生成（clean / 1 ファイル変更） | 500.0 ms 以下 | **50.34 ms / 53.40 ms** |
-| Selector 最大 RAM（10,000 ファイル） | 50.0 MB 以下 | **8.504 MB** |
-| Runner 監督プロセス最大 RAM（`--jobs 4`） | 10.0 MB 以下 | **8.508 MB** |
+| 配布バイナリ容量 | 10.0 MB 以下 | **334.5 KB**（0.327 MB） |
+| CLI 起動時間（P50） | 20.0 ms 以下 | **11.44 ms** |
+| 変更なし計画生成（small / medium） | 50.0 ms 以下 | **13.35 ms / 17.55 ms** |
+| 10,000 ファイル計画生成（clean / 1 ファイル変更） | 500.0 ms 以下 | **46.56 ms / 52.43 ms** |
+| Selector 最大 RAM（10,000 ファイル） | 50.0 MB 以下 | **8.371 MB** |
+| Runner 監督プロセス最大 RAM（`--jobs 4`） | 10.0 MB 以下 | **8.254 MB** |
 | 10,000 回累積実行後の `.lci/` 総容量 | 容量上限内 | **197,383 bytes**（約 192.8 KiB） |
 
-600ファイル・60モジュールの中規模モノレポで1ファイルを変更した検証では、全件実行（60タスク）がウォーム時に1,248.55 msを要しました。
-これに対しAdaptiveモードは推移的影響を含む8タスクを選択し、コールド時295.88 ms、ウォーム時31.75 ms（8件キャッシュ一致、約39.3倍高速）で完了しました。
+600ファイル・60モジュールの中規模モノレポで1ファイルを変更した検証では、全件実行（60タスク）がウォーム時に1,497.29 msを要しました。
+これに対しAdaptiveモードは推移的影響を含む8タスクを選択し、コールド時324.47 ms、ウォーム時26.92 ms（8件キャッシュ一致、約55.6倍高速）で完了しました。
 一方、同じ1ファイル変更に対して静的パスフィルターは1タスクのみを選択し、推移的に依存する7タスクを見逃しました。
 
 ### 導入方法
@@ -205,7 +208,10 @@ lci plan --adaptive
 lci plan --adaptive --json
 
 # 5. 既定の Adaptive モードで必要な検証だけを実行
+#    任意: --sub-package（テスト変更時の関数・ファイル絞り込み）、--trace-deps（動的ファイル参照の記録）
 lci run --adaptive
+lci run --adaptive --sub-package
+lci run --adaptive --trace-deps
 
 # 6. 選択・省略の根拠確認、DAG 出力、履歴・キャッシュ管理
 lci explain
