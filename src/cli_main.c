@@ -33,7 +33,12 @@ static void safe_copy_str(char *dst, size_t dst_cap, const char *src) {
         dst[0] = '\0';
         return;
     }
-    snprintf(dst, dst_cap, "%s", src);
+    size_t n = strlen(src);
+    if (n >= dst_cap) {
+        n = dst_cap - 1u;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
 }
 
 static void get_self_exe_path(const char *argv0, char *out, size_t cap) {

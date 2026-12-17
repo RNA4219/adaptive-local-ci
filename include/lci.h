@@ -104,6 +104,14 @@ void lci_buf_clear(lci_buf_t *b);
 void lci_buf_append_bytes(lci_buf_t *b, const void *src, size_t n);
 void lci_buf_append_str(lci_buf_t *b, const char *s);
 void lci_buf_append_char(lci_buf_t *b, char c);
+#if defined(__MINGW32__) && !defined(__clang__)
+#define LCI_FMT_ATTR(a, b) __attribute__((format(gnu_printf, a, b)))
+#elif defined(__GNUC__) || defined(__clang__)
+#define LCI_FMT_ATTR(a, b) __attribute__((format(printf, a, b)))
+#else
+#define LCI_FMT_ATTR(a, b)
+#endif
+LCI_FMT_ATTR(2, 3)
 void lci_buf_append_fmt(lci_buf_t *b, const char *fmt, ...);
 void lci_buf_append_json_str(lci_buf_t *b, const char *s);
 

@@ -3,7 +3,10 @@
 #include <windows.h>
 #include <direct.h>
 #else
-#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _XOPEN_SOURCE 700
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -54,9 +57,10 @@ static bool resolve_abs_path(const char *in_path, char *out_buf, size_t out_cap)
         snprintf(out_buf, out_cap, "%s", in_path);
     }
 #else
-    char tmp[1024];
-    if (realpath(in_path, tmp) != NULL) {
-        snprintf(out_buf, out_cap, "%.*s", (int)(out_cap - 1u), tmp);
+    char *rp = realpath(in_path, NULL);
+    if (rp != NULL) {
+        snprintf(out_buf, out_cap, "%.*s", (int)(out_cap - 1u), rp);
+        free(rp);
     } else {
         if (is_abs_path(in_path)) {
             snprintf(out_buf, out_cap, "%.*s", (int)(out_cap - 1u), in_path);
@@ -353,7 +357,7 @@ static void compute_or_load_toolchain_fp(const lci_project_t *proj, char out_fp[
         snprintf(out_fp, 128u, "host-default-v1");
     }
 
-    char persist_line[192];
+    char persist_line[256];
     snprintf(persist_line, sizeof(persist_line), "%s:%s", path_sha, out_fp);
     (void)lci_atomic_write_file_ex(fp_path, persist_line, strlen(persist_line), false);
 }
@@ -2320,7 +2324,7 @@ static bool dir_has_csproj(const char *dir_path, char *out_name, size_t cap) {
         while ((de = readdir(dp)) != NULL) {
             size_t len = strlen(de->d_name);
             if (len > 7u && strcmp(de->d_name + len - 7u, ".csproj") == 0) {
-                snprintf(out_name, cap, "%s", de->d_name);
+                snprintf(out_name, cap, "%.*s", (int)(cap - 1u), de->d_name);
                 found = true;
                 break;
             }

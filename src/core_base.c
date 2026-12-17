@@ -227,9 +227,7 @@ void lci_buf_append_char(lci_buf_t *b, char c) {
     b->data[b->len] = '\0';
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((format(printf, 2, 0)))
-#endif
+LCI_FMT_ATTR(2, 0)
 static void buf_append_vfmt(lci_buf_t *b, const char *fmt, va_list ap) {
     va_list ap_copy;
     va_copy(ap_copy, ap);
