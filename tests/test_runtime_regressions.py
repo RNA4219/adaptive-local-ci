@@ -1472,5 +1472,66 @@ def test_warm_lockfile_utime_transitive_cache_key_staged_persistence_and_unresol
     assert j_bd["change_summary"]["merge_base_drift"] is True
 
 
+def test_runner_prefers_repo_local_venv_over_broken_global_path(
+    lci_bin: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """Repo-local .venv/Scripts (Windows) or .venv/bin (POSIX) must take precedence over global PATH stubs."""
+    fake_global = tmp_path / "fake_global_bin"
+    fake_global.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        bad_stub = fake_global / "lci_venv_probe.cmd"
+        bad_stub.write_text("@echo GLOBAL_STUB\r\n@exit /b 99\r\n", encoding="utf-8")
+    else:
+        bad_stub = fake_global / "lci_venv_probe"
+        bad_stub.write_text("#!/bin/sh\necho GLOBAL_STUB\nexit 99\n", encoding="utf-8")
+        bad_stub.chmod(0o755)
+
+    cfg = {
+        "schema_version": 1,
+        "project_name": "venv-auto-resolve",
+        "trusted": True,
+        "modules": [{"id": "app", "path": "app", "language": "python", "deps": []}],
+        "tasks": [
+            {"id": "app:direct", "module": "app", "category": "unit", "command": "lci_venv_probe", "mandatory": True},
+            {"id": "app:shell", "module": "app", "category": "unit", "command": "lci_venv_probe && lci_venv_probe", "mandatory": True},
+        ],
+    }
+    repo = init_git_repo(
+        tmp_path / "venv_repo",
+        config_data=cfg,
+        files={".gitignore": ".venv/\n", "app/mod.py": "x = 1\n"},
+    )
+    if os.name == "nt":
+        venv_bin = repo / ".venv" / "Scripts"
+        venv_bin.mkdir(parents=True, exist_ok=True)
+        good_tool = venv_bin / "lci_venv_probe.cmd"
+        good_tool.write_text("@echo VENV_OK\r\n@exit /b 0\r\n", encoding="utf-8")
+    else:
+        venv_bin = repo / ".venv" / "bin"
+        venv_bin.mkdir(parents=True, exist_ok=True)
+        good_tool = venv_bin / "lci_venv_probe"
+        good_tool.write_text("#!/bin/sh\necho VENV_OK\nexit 0\n", encoding="utf-8")
+        good_tool.chmod(0o755)
+
+    custom_env = os.environ.copy()
+    custom_env["PATH"] = str(fake_global) + os.pathsep + custom_env.get("PATH", "")
+    proc = subprocess.run(
+        [str(lci_bin), "run", "--full", "--json"],
+        cwd=str(repo),
+        env=custom_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    report = json.loads(proc.stdout)
+    _report_validator().validate(report)
+    statuses = {t["id"]: t["status"] for t in report["plan_and_results"]["selected_tasks"]}
+    assert statuses == {"app:direct": "passed", "app:shell": "passed"}
+
+
+
 
 

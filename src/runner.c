@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -543,6 +544,8 @@ typedef struct {
 typedef struct {
     lci_exe_cache_entry_t slots[32];
     wchar_t *cached_root_wworkdir;
+    wchar_t venv_scripts_wdir[1024];
+    bool has_venv_scripts;
 } lci_exe_cache_t;
 
 static bool lci_runner_strieq_ascii(const char *a, const char *b) {
@@ -648,40 +651,59 @@ static const wchar_t *lci_resolve_cached_exe_win32(lci_exe_cache_t *ec, const ch
     }
 
     bool has_dot_exe = (strlen(exe_tok) >= 4u && lci_runner_strieq_ascii(exe_tok + strlen(exe_tok) - 4u, ".exe"));
-    if (!has_dot_exe) {
-        wchar_t wcmd_hit[1024], wbat_hit[1024], wexe_hit[1024];
-        DWORD n_exe = SearchPathW(NULL, wtok, L".exe", 1024, wexe_hit, NULL);
-        DWORD n_cmd = SearchPathW(NULL, wtok, L".cmd", 1024, wcmd_hit, NULL);
-        DWORD n_bat = SearchPathW(NULL, wtok, L".bat", 1024, wbat_hit, NULL);
-        if ((n_cmd > 0 || n_bat > 0) && n_exe == 0) {
-            ent->is_shell_script = true;
-            *out_force_shell = true;
-            return NULL;
-        }
-        if (n_exe > 0 && n_exe < 1024 && n_cmd == 0 && n_bat == 0) {
-            wcscpy(ent->wpath, wexe_hit);
-            ent->has_resolved_exe = true;
-            return ent->wpath;
-        }
-        /* If both .exe and .cmd/.bat exist on PATH, let cmd.exe apply PATHEXT precedence */
-        if (n_cmd > 0 || n_bat > 0) {
-            ent->is_shell_script = true;
-            *out_force_shell = true;
-        }
-        return NULL;
+    const wchar_t *search_dirs[2];
+    size_t dir_cnt = 0;
+    if (ec->has_venv_scripts && ec->venv_scripts_wdir[0] != L'\0') {
+        search_dirs[dir_cnt++] = ec->venv_scripts_wdir;
     }
+    search_dirs[dir_cnt++] = NULL;
 
-    DWORD n_exe = SearchPathW(NULL, wtok, NULL, 1024, ent->wpath, NULL);
-    if (n_exe > 0 && n_exe < 1024) {
-        ent->has_resolved_exe = true;
-        return ent->wpath;
+    for (size_t di = 0; di < dir_cnt; di++) {
+        const wchar_t *sdir = search_dirs[di];
+        if (!has_dot_exe) {
+            wchar_t wcmd_hit[1024], wbat_hit[1024], wexe_hit[1024];
+            DWORD n_exe = SearchPathW(sdir, wtok, L".exe", 1024, wexe_hit, NULL);
+            DWORD n_cmd = SearchPathW(sdir, wtok, L".cmd", 1024, wcmd_hit, NULL);
+            DWORD n_bat = SearchPathW(sdir, wtok, L".bat", 1024, wbat_hit, NULL);
+            if ((n_cmd > 0 || n_bat > 0) && n_exe == 0) {
+                ent->is_shell_script = true;
+                *out_force_shell = true;
+                return NULL;
+            }
+            if (n_exe > 0 && n_exe < 1024 && n_cmd == 0 && n_bat == 0) {
+                wcscpy(ent->wpath, wexe_hit);
+                ent->has_resolved_exe = true;
+                return ent->wpath;
+            }
+            /* If both .exe and .cmd/.bat exist in the same candidate directory, let cmd.exe apply PATHEXT precedence */
+            if (n_cmd > 0 || n_bat > 0) {
+                ent->is_shell_script = true;
+                *out_force_shell = true;
+                return NULL;
+            }
+        } else {
+            DWORD n_exe = SearchPathW(sdir, wtok, NULL, 1024, ent->wpath, NULL);
+            if (n_exe > 0 && n_exe < 1024) {
+                ent->has_resolved_exe = true;
+                return ent->wpath;
+            }
+        }
     }
     return NULL;
 }
 
-static wchar_t *lci_build_win32_trace_env(const char *trace_out, const char *repo_root, const char *pytrace_dir) {
+static wchar_t *lci_build_win32_child_env(
+    const char *trace_out,
+    const char *repo_root,
+    const char *pytrace_dir,
+    const wchar_t *venv_scripts_wdir
+) {
     wchar_t *base = GetEnvironmentStringsW();
     if (!base) return NULL;
+
+    bool has_trace = (trace_out != NULL && trace_out[0] != '\0');
+    bool has_pytrace = (pytrace_dir != NULL && pytrace_dir[0] != '\0');
+    bool has_venv = (venv_scripts_wdir != NULL && venv_scripts_wdir[0] != L'\0');
 
     /* Count existing chars and build updated UTF-16 double-NUL block */
     size_t cap = 32768u;
@@ -693,22 +715,29 @@ static wchar_t *lci_build_win32_trace_env(const char *trace_out, const char *rep
     }
 
     wchar_t *existing_pypath = NULL;
+    wchar_t *existing_path = NULL;
     for (const wchar_t *p = base; *p != L'\0'; ) {
         size_t slen = wcslen(p);
         bool skip = false;
-        if (_wcsnicmp(p, L"LCI_TRACE_OUT=", 14) == 0 ||
-            _wcsnicmp(p, L"LCI_REPO_ROOT=", 14) == 0) {
+        if (has_trace && (_wcsnicmp(p, L"LCI_TRACE_OUT=", 14) == 0 ||
+                          _wcsnicmp(p, L"LCI_REPO_ROOT=", 14) == 0)) {
             skip = true;
-        } else if (_wcsnicmp(p, L"PYTHONPATH=", 11) == 0) {
+        } else if (has_pytrace && _wcsnicmp(p, L"PYTHONPATH=", 11) == 0) {
             skip = true;
+            free(existing_pypath);
             existing_pypath = (wchar_t *)malloc((slen - 11u + 1u) * sizeof(wchar_t));
             if (existing_pypath) wcscpy(existing_pypath, p + 11);
+        } else if (has_venv && _wcsnicmp(p, L"PATH=", 5) == 0) {
+            skip = true;
+            free(existing_path);
+            existing_path = (wchar_t *)malloc((slen - 5u + 1u) * sizeof(wchar_t));
+            if (existing_path) wcscpy(existing_path, p + 5);
         }
         if (!skip) {
             while (len + slen + 2u >= cap) {
                 cap *= 2u;
                 wchar_t *no = (wchar_t *)realloc(out, cap * sizeof(wchar_t));
-                if (!no) { free(existing_pypath); free(out); FreeEnvironmentStringsW(base); return NULL; }
+                if (!no) { free(existing_path); free(existing_pypath); free(out); FreeEnvironmentStringsW(base); return NULL; }
                 out = no;
             }
             memcpy(out + len, p, (slen + 1u) * sizeof(wchar_t));
@@ -718,27 +747,52 @@ static wchar_t *lci_build_win32_trace_env(const char *trace_out, const char *rep
     }
     FreeEnvironmentStringsW(base);
 
-    char kv1[720], kv2[720];
-    snprintf(kv1, sizeof(kv1), "LCI_TRACE_OUT=%s", trace_out);
-    snprintf(kv2, sizeof(kv2), "LCI_REPO_ROOT=%s", repo_root);
-    const char *kvs[2] = { kv1, kv2 };
-    for (int i = 0; i < 2; i++) {
-        wchar_t *wkv = lci_utf8_to_wide_malloc(kvs[i]);
-        if (wkv) {
-            size_t slen = wcslen(wkv);
-            while (len + slen + 2u >= cap) {
-                cap *= 2u;
-                wchar_t *no = (wchar_t *)realloc(out, cap * sizeof(wchar_t));
-                if (!no) { free(wkv); free(existing_pypath); free(out); return NULL; }
-                out = no;
+    if (has_venv) {
+        size_t vlen = wcslen(venv_scripts_wdir);
+        size_t plen = existing_path ? wcslen(existing_path) : 0u;
+        size_t need = 5u + vlen + (plen > 0 ? (1u + plen) : 0u) + 2u;
+        while (len + need >= cap) {
+            cap *= 2u;
+            wchar_t *no = (wchar_t *)realloc(out, cap * sizeof(wchar_t));
+            if (!no) { free(existing_path); free(existing_pypath); free(out); return NULL; }
+            out = no;
+        }
+        memcpy(out + len, L"Path=", 5u * sizeof(wchar_t));
+        len += 5u;
+        memcpy(out + len, venv_scripts_wdir, vlen * sizeof(wchar_t));
+        len += vlen;
+        if (plen > 0) {
+            out[len++] = L';';
+            memcpy(out + len, existing_path, plen * sizeof(wchar_t));
+            len += plen;
+        }
+        out[len++] = L'\0';
+    }
+    free(existing_path);
+
+    if (has_trace) {
+        char kv1[720], kv2[720];
+        snprintf(kv1, sizeof(kv1), "LCI_TRACE_OUT=%s", trace_out);
+        snprintf(kv2, sizeof(kv2), "LCI_REPO_ROOT=%s", repo_root ? repo_root : ".");
+        const char *kvs[2] = { kv1, kv2 };
+        for (int i = 0; i < 2; i++) {
+            wchar_t *wkv = lci_utf8_to_wide_malloc(kvs[i]);
+            if (wkv) {
+                size_t slen = wcslen(wkv);
+                while (len + slen + 2u >= cap) {
+                    cap *= 2u;
+                    wchar_t *no = (wchar_t *)realloc(out, cap * sizeof(wchar_t));
+                    if (!no) { free(wkv); free(existing_pypath); free(out); return NULL; }
+                    out = no;
+                }
+                memcpy(out + len, wkv, (slen + 1u) * sizeof(wchar_t));
+                len += slen + 1u;
+                free(wkv);
             }
-            memcpy(out + len, wkv, (slen + 1u) * sizeof(wchar_t));
-            len += slen + 1u;
-            free(wkv);
         }
     }
 
-    if (pytrace_dir && pytrace_dir[0]) {
+    if (has_pytrace) {
         wchar_t *wdir = lci_utf8_to_wide_malloc(pytrace_dir);
         if (wdir) {
             size_t dlen = wcslen(wdir);
@@ -807,12 +861,21 @@ static bool lci_spawn_task(
 
     wchar_t *wenv = NULL;
     DWORD create_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
-    if (plan->trace_deps && proj->state_local_dir[0]) {
-        char trace_out[680];
-        char pytrace_dir[640];
-        lci_trace_task_file_path(proj, task_idx, trace_out);
-        snprintf(pytrace_dir, sizeof(pytrace_dir), "%s/tmp/lci_pytrace", proj->state_local_dir);
-        wenv = lci_build_win32_trace_env(trace_out, proj->repo_root, pytrace_dir);
+    bool want_trace = (plan->trace_deps && proj->state_local_dir[0] != '\0');
+    bool want_venv = (exe_cache != NULL && exe_cache->has_venv_scripts);
+    if (want_trace || want_venv) {
+        char trace_out[680] = {0};
+        char pytrace_dir[640] = {0};
+        if (want_trace) {
+            lci_trace_task_file_path(proj, task_idx, trace_out);
+            snprintf(pytrace_dir, sizeof(pytrace_dir), "%s/tmp/lci_pytrace", proj->state_local_dir);
+        }
+        wenv = lci_build_win32_child_env(
+            want_trace ? trace_out : NULL,
+            proj->repo_root,
+            want_trace ? pytrace_dir : NULL,
+            want_venv ? exe_cache->venv_scripts_wdir : NULL
+        );
         if (wenv) create_flags |= CREATE_UNICODE_ENVIRONMENT;
     }
 
@@ -1020,6 +1083,35 @@ static bool lci_spawn_task(
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[0]);
         close(pipefd[1]);
+        {
+            const char *roots[2] = { workdir, proj->repo_root };
+            const char *vsubs[2] = { ".venv/bin", "venv/bin" };
+            bool found_vbin = false;
+            for (size_t ri = 0; ri < 2u && !found_vbin; ri++) {
+                if (!roots[ri] || !roots[ri][0]) continue;
+                for (size_t si = 0; si < 2u; si++) {
+                    char vbin[1024];
+                    snprintf(vbin, sizeof(vbin), "%s/%s", roots[ri], vsubs[si]);
+                    struct stat vst;
+                    if (stat(vbin, &vst) == 0 && S_ISDIR(vst.st_mode)) {
+                        const char *old_path = getenv("PATH");
+                        size_t plen = strlen(vbin) + (old_path ? strlen(old_path) : 0u) + 4u;
+                        char *new_path = (char *)malloc(plen);
+                        if (new_path) {
+                            if (old_path && old_path[0]) {
+                                snprintf(new_path, plen, "%s:%s", vbin, old_path);
+                            } else {
+                                snprintf(new_path, plen, "%s", vbin);
+                            }
+                            setenv("PATH", new_path, 1);
+                            free(new_path);
+                        }
+                        found_vbin = true;
+                        break;
+                    }
+                }
+            }
+        }
         if (trace_out[0]) {
             setenv("LCI_TRACE_OUT", trace_out, 1);
             setenv("LCI_REPO_ROOT", proj->repo_root, 1);
@@ -1609,6 +1701,22 @@ lci_exit_code_t lci_runner_execute(
 #ifdef _WIN32
         const char *root_wd = (proj->repo_root[0] != '\0') ? proj->repo_root : ".";
         exe_cache.cached_root_wworkdir = lci_utf8_to_wide_malloc(root_wd);
+        {
+            static const char *const vrels[2] = { ".venv/Scripts", "venv/Scripts" };
+            for (size_t vi = 0; vi < 2u; vi++) {
+                char vcand[1024];
+                snprintf(vcand, sizeof(vcand), "%s/%s", root_wd, vrels[vi]);
+                if (lci_dir_exists(vcand)) {
+                    for (size_t ci = 0; vcand[ci] != '\0'; ci++) {
+                        if (vcand[ci] == '/') vcand[ci] = '\\';
+                    }
+                    if (MultiByteToWideChar(CP_UTF8, 0, vcand, -1, exe_cache.venv_scripts_wdir, 1024) > 0) {
+                        exe_cache.has_venv_scripts = true;
+                    }
+                    break;
+                }
+            }
+        }
 #endif
     }
     uint32_t io_poll_ms = lci_get_io_poll_ms();

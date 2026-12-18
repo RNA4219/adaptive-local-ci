@@ -29,7 +29,7 @@ $(BIN): $(SRCS) include/lci.h
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $(SRCS) -o $(BIN) $(LDFLAGS)
 
-PYTHON ?= $(shell command -v python 2>/dev/null || command -v python3 2>/dev/null || echo python)
+PYTHON ?= $(shell if [ -x .venv/Scripts/python.exe ]; then echo .venv/Scripts/python.exe; elif [ -x .venv/bin/python ]; then echo .venv/bin/python; elif python -c "import sys" >/dev/null 2>&1; then command -v python; elif python3 -c "import sys" >/dev/null 2>&1; then command -v python3; elif py -3 -c "import sys" >/dev/null 2>&1; then echo "py -3"; else echo python; fi)
 
 test: $(BIN)
 	$(PYTHON) -B -m pytest tests -q -p no:cacheprovider
