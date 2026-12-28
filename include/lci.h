@@ -10,7 +10,7 @@
 #define LCI_POLICY_VERSION "lci-policy-v1.1"
 #define LCI_ARENA_CANARY 0x4C43494152454E41ULL
 
-/* Deterministic Exit Codes (Section 21 & INTERFACE_CONTRACTS.md) */
+/* Deterministic Exit Codes (Section 21 & docs/INTERFACE_CONTRACTS.md) */
 typedef enum {
     LCI_EXIT_OK = 0,
     LCI_EXIT_VERIFICATION_FAILED = 1,
