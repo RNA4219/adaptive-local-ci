@@ -28,7 +28,7 @@ pytest -q
 
 ```bash
 python benchmarks/benchmark_runner.py --out benchmarks/results/latest.json
-python benchmarks/render_benchmark_report.py --input benchmarks/results/latest.json --out BENCHMARK_RESULTS.md
+python benchmarks/render_benchmark_report.py --input benchmarks/results/latest.json --out docs/BENCHMARK_RESULTS.md
 ```
 
 ## Engineering Invariants

@@ -18,7 +18,7 @@ By safely selecting and running only the verifications affected by your changes,
 - Prioritizes failure-prone checks using historical failure rates and execution times, while avoiding redundant runs with a 12-component SHA-256 verifying-trace cache covering sources, lockfiles, configs, commands, toolchains, and allowlisted environment inputs.
 - Supports concurrent runs across multiple `git worktree` checkouts using lock-free append-only history segments, alongside quota-bounded cache and journal garbage collection (GC).
 
-Benchmarks on Windows x64 ([BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md)) confirm that all configured resource budgets are met:
+Benchmarks on Windows x64 ([BENCHMARK_RESULTS.md](docs/BENCHMARK_RESULTS.md)) confirm that all configured resource budgets are met:
 
 | Metric | Target Budget | Measured (Windows x64) |
 |---|---:|---:|
@@ -121,19 +121,19 @@ Full design rationales, language selection benchmarks, caching/journal policies,
 
 | Document | Contents |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | 11-module single-binary architecture and multi-worktree concurrency topology |
-| [LANGUAGE_SELECTION.md](LANGUAGE_SELECTION.md) | Empirical 7-language / 8-configuration PoC benchmarks and multi-criteria selection |
-| [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) | Architecture Decision Records (`ADR-001`..`ADR-006`) |
-| [REFERENCES.md](REFERENCES.md) | Primary source synthesis (Anthropic TIA, Anthropic Scion, Meltype, 26 comparative systems) |
-| [OPTIMIZATION_MODEL.md](OPTIMIZATION_MODEL.md) | Constrained multi-objective model and self-lightweight short-circuit conditions |
-| [RESOURCE_BUDGET.md](RESOURCE_BUDGET.md) | Resource budgets, 5-category accounting across engine/target/history/cache, and 10,000-run bounds |
-| [GUARANTEE_BOUNDARIES.md](GUARANTEE_BOUNDARIES.md) | 9-state Evidence Gate taxonomy, TOCTOU detection, and explicit non-guarantees |
-| [INTERFACE_CONTRACTS.md](INTERFACE_CONTRACTS.md) | Complete CLI surface, exit codes, `lci.json` schema, and `lci.report.v1` JSON contract |
-| [CACHE_POLICY.md](CACHE_POLICY.md) | 12-component verifying-trace cache, secret redaction, and cost-weighted LRU GC |
-| [JOURNAL_POLICY.md](JOURNAL_POLICY.md) | Append-only segment WAL, lazy rollup, history freshness, and flaky test governance |
-| [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md) | Empirical resource budget, selection ablation, and 10,000-run stability report |
-| [LIMITATIONS.md](LIMITATIONS.md) | Static-analysis bounds, OS enforcement differences, and test-oracle ceilings |
-| [ROADMAP.md](ROADMAP.md) | Planned future extensions |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | 11-module single-binary architecture and multi-worktree concurrency topology |
+| [LANGUAGE_SELECTION.md](docs/LANGUAGE_SELECTION.md) | Empirical 7-language / 8-configuration PoC benchmarks and multi-criteria selection |
+| [DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) | Architecture Decision Records (`ADR-001`..`ADR-006`) |
+| [REFERENCES.md](docs/REFERENCES.md) | Primary source synthesis (Anthropic TIA, Anthropic Scion, Meltype, 26 comparative systems) |
+| [OPTIMIZATION_MODEL.md](docs/OPTIMIZATION_MODEL.md) | Constrained multi-objective model and self-lightweight short-circuit conditions |
+| [RESOURCE_BUDGET.md](docs/RESOURCE_BUDGET.md) | Resource budgets, 5-category accounting across engine/target/history/cache, and 10,000-run bounds |
+| [GUARANTEE_BOUNDARIES.md](docs/GUARANTEE_BOUNDARIES.md) | 9-state Evidence Gate taxonomy, TOCTOU detection, and explicit non-guarantees |
+| [INTERFACE_CONTRACTS.md](docs/INTERFACE_CONTRACTS.md) | Complete CLI surface, exit codes, `lci.json` schema, and `lci.report.v1` JSON contract |
+| [CACHE_POLICY.md](docs/CACHE_POLICY.md) | 12-component verifying-trace cache, secret redaction, and cost-weighted LRU GC |
+| [JOURNAL_POLICY.md](docs/JOURNAL_POLICY.md) | Append-only segment WAL, lazy rollup, history freshness, and flaky test governance |
+| [BENCHMARK_RESULTS.md](docs/BENCHMARK_RESULTS.md) | Empirical resource budget, selection ablation, and 10,000-run stability report |
+| [LIMITATIONS.md](docs/LIMITATIONS.md) | Static-analysis bounds, OS enforcement differences, and test-oracle ceilings |
+| [ROADMAP.md](docs/ROADMAP.md) | Planned future extensions |
 
 ### License
 
@@ -155,7 +155,7 @@ lciは、単一バイナリの超軽量なローカル実行基盤と、変更�
 - 過去の失敗履歴と実行時間から失敗しやすい検証を優先実行しつつ、ソース・ロックファイル・設定・コマンド・ツールチェーン等を含む12要素のSHA-256検証キャッシュで重複実行を回避します。
 - 複数のgit worktreeから同時に起動してもロック競合を起こさない追記セグメント方式の履歴共有と、上限付きのキャッシュおよび履歴の自動回収（GC）を備えています。
 
-Windows x64環境でのベンチマーク（[BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md)）では、設定したすべての資源予算を満たす実測値を確認しています。
+Windows x64環境でのベンチマーク（[BENCHMARK_RESULTS.md](docs/BENCHMARK_RESULTS.md)）では、設定したすべての資源予算を満たす実測値を確認しています。
 
 | 指標 | 設計上限 | 実測値（Windows x64） |
 |---|---:|---:|
@@ -258,19 +258,19 @@ Evidence Gateはすべてのタスクをpassed・cached・skipped・failed・tim
 
 | ドキュメント | 内容 |
 |---|---|
-| [ARCHITECTURE.md](ARCHITECTURE.md) | 11モジュール構成と複数 worktree 並行実行トポロジ |
-| [LANGUAGE_SELECTION.md](LANGUAGE_SELECTION.md) | 7言語・8構成 PoC の実測比較と多基準選定記録 |
-| [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) | アーキテクチャ決定記録（ADR-001〜006） |
-| [REFERENCES.md](REFERENCES.md) | 一次資料（Anthropic TIA・Scion・Meltype・比較対象26システム等）の設計原理整理 |
-| [OPTIMIZATION_MODEL.md](OPTIMIZATION_MODEL.md) | 制約付き多目的最適化モデルと軽量短絡条件 |
-| [RESOURCE_BUDGET.md](RESOURCE_BUDGET.md) | 資源予算、エンジン・対象プロジェクト・履歴などの5区分別の資源集計、10,000回ライフサイクル制約 |
-| [GUARANTEE_BOUNDARIES.md](GUARANTEE_BOUNDARIES.md) | 9状態 Evidence Gate、TOCTOU 検知、明示的非保証 |
-| [INTERFACE_CONTRACTS.md](INTERFACE_CONTRACTS.md) | 全 CLI コマンド、終了コード、`lci.json` と `lci.report.v1` 契約 |
-| [CACHE_POLICY.md](CACHE_POLICY.md) | 12要素検証キャッシュ、秘密保護、コスト重み付き LRU GC |
-| [JOURNAL_POLICY.md](JOURNAL_POLICY.md) | 追記セグメント WAL、遅延集約、履歴鮮度と Flaky 判定 |
-| [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md) | 資源予算・選択アブレーション・10,000回安定性の実測報告 |
-| [LIMITATIONS.md](LIMITATIONS.md) | 静的解析の限界、OS 間制御差、オラクル上限 |
-| [ROADMAP.md](ROADMAP.md) | 今後の拡張計画 |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | 11モジュール構成と複数 worktree 並行実行トポロジ |
+| [LANGUAGE_SELECTION.md](docs/LANGUAGE_SELECTION.md) | 7言語・8構成 PoC の実測比較と多基準選定記録 |
+| [DESIGN_DECISIONS.md](docs/DESIGN_DECISIONS.md) | アーキテクチャ決定記録（ADR-001〜006） |
+| [REFERENCES.md](docs/REFERENCES.md) | 一次資料（Anthropic TIA・Scion・Meltype・比較対象26システム等）の設計原理整理 |
+| [OPTIMIZATION_MODEL.md](docs/OPTIMIZATION_MODEL.md) | 制約付き多目的最適化モデルと軽量短絡条件 |
+| [RESOURCE_BUDGET.md](docs/RESOURCE_BUDGET.md) | 資源予算、エンジン・対象プロジェクト・履歴などの5区分別の資源集計、10,000回ライフサイクル制約 |
+| [GUARANTEE_BOUNDARIES.md](docs/GUARANTEE_BOUNDARIES.md) | 9状態 Evidence Gate、TOCTOU 検知、明示的非保証 |
+| [INTERFACE_CONTRACTS.md](docs/INTERFACE_CONTRACTS.md) | 全 CLI コマンド、終了コード、`lci.json` と `lci.report.v1` 契約 |
+| [CACHE_POLICY.md](docs/CACHE_POLICY.md) | 12要素検証キャッシュ、秘密保護、コスト重み付き LRU GC |
+| [JOURNAL_POLICY.md](docs/JOURNAL_POLICY.md) | 追記セグメント WAL、遅延集約、履歴鮮度と Flaky 判定 |
+| [BENCHMARK_RESULTS.md](docs/BENCHMARK_RESULTS.md) | 資源予算・選択アブレーション・10,000回安定性の実測報告 |
+| [LIMITATIONS.md](docs/LIMITATIONS.md) | 静的解析の限界、OS 間制御差、オラクル上限 |
+| [ROADMAP.md](docs/ROADMAP.md) | 今後の拡張計画 |
 
 ### ライセンス
 

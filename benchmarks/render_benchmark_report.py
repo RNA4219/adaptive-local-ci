@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render `BENCHMARK_RESULTS.md` strictly from measured benchmark JSON (never silently passing missing fields)."""
+"""Render `docs/BENCHMARK_RESULTS.md` strictly from measured benchmark JSON (never silently passing missing fields)."""
 from __future__ import annotations
 
 import argparse
@@ -108,7 +108,7 @@ def render_report(input_json: pathlib.Path, out_md: pathlib.Path) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", type=pathlib.Path, required=True)
-    ap.add_argument("--out", type=pathlib.Path, default=REPO_ROOT / "BENCHMARK_RESULTS.md")
+    ap.add_argument("--out", type=pathlib.Path, default=REPO_ROOT / "docs" / "BENCHMARK_RESULTS.md")
     args = ap.parse_args()
     render_report(args.input, args.out)
     print(f"Rendered {args.out}")
